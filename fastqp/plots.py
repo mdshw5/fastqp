@@ -1,13 +1,12 @@
 from __future__ import division
 
-import sys
+import os
 import numpy as np
 import math
 import matplotlib as mpl
-if sys.platform is not 'darwin':
+if not os.environ.get('MPLBACKEND'):
     mpl.use('Agg')
 import matplotlib.pyplot as plt
-import matplotlib.mlab as mlab
 import scipy.stats
 from matplotlib.colors import LinearSegmentedColormap
 from cycler import cycler
@@ -19,12 +18,33 @@ except:
     from fastqp.backports import Counter
 import itertools
 from collections import defaultdict
-from distutils.version import LooseVersion
 
-if LooseVersion(mpl.__version__) <= '1.5.9':
-    legend_bg_color_kw = 'axis_bgcolor'
-else:
-    legend_bg_color_kw = 'facecolor'
+# matplotlib >= 2.0 spelling; setup.py requires matplotlib >= 3.5
+legend_bg_color_kw = 'facecolor'
+
+
+def _get_cmap(name):
+    """ Return a named colormap across supported matplotlib versions.
+
+    matplotlib.cm.get_cmap was deprecated in 3.7 and removed in 3.11;
+    the matplotlib.colormaps registry exists since 3.5.
+    """
+    try:
+        return mpl.colormaps[name]
+    except AttributeError:  # pragma: no cover - matplotlib < 3.5
+        return mpl.cm.get_cmap(name)
+
+
+def _mismatch_fraction(counts, ref, pos, alt):
+    """ Return the fraction of `alt` calls among reads with `ref` at `pos`.
+
+    Positions with no reference observations are reported as 0.0 instead of
+    raising ZeroDivisionError (see issue #33).
+    """
+    total = sum(counts[ref][pos].values())
+    if total == 0:
+        return 0.0
+    return counts[ref][pos][alt] / total
 
 viridis_data = [[0.26700401, 0.00487433, 0.32941519], [
     0.26851048, 0.00960483, 0.33542652
@@ -308,7 +328,7 @@ def qualplot(positions, quantiles, filename, fig_kw):
     ax.axis((x1, x2, 0, max(Q4)))
     box = ax.get_position()
     ax.set_position([box.x0, box.y0, box.width, box.height])
-    ax.yaxis.grid(visible=True, which='major', **{'color': 'gray', 'linestyle': ':'})
+    ax.yaxis.grid(True, which='major', **{'color': 'gray', 'linestyle': ':'})
     ax.legend(
         ('100-75%', '75-50%', '50-25%', '25-0%', 'Median'),
         bbox_to_anchor=(0, 0.25),
@@ -329,7 +349,7 @@ def qualdist(qualities, filename, fig_kw):
         counts += value
     x, y = zip(*sorted(counts.items(), key=lambda x: x[0]))
     ax.bar([_ - 1 for _ in x], y, color=(0.1, 0.6, 0.8))
-    ax.yaxis.grid(visible=True, which='major', **{'color': 'gray', 'linestyle': ':'})
+    ax.yaxis.grid(True, which='major', **{'color': 'gray', 'linestyle': ':'})
     ax.set_axisbelow(True)
     x1, x2, y1, y2 = ax.axis()
     ax.axis((x1, max(x), 0, y2))
@@ -367,8 +387,8 @@ def qualmap(qualities, filename, fig_kw):
     ax.axhline(y=20, linestyle=':', color='gray')
     ax.axhline(y=30, linestyle=':', color='gray')
     cbar = fig.colorbar(imax, orientation='horizontal', shrink=0.5)
-    cbar_labels = [item.get_text() for item in cbar.ax.get_xticklabels()]
-    cbar.ax.set_xticklabels(cbar_labels, rotation=45)
+    for label in cbar.ax.get_xticklabels():
+        label.set_rotation(45)
     cbar.ax.set_title('')
     ax.set_title('Quality score heatmap')
     ax.set_xlabel('Cycle')
@@ -382,11 +402,11 @@ def nucplot(positions, nucs, counts, filename, fig_kw):
         'B'
     ]
     max_depth = sum(tuple(counts[1].values()))
-    cmap = mpl.cm.get_cmap(name='Set1')
+    cmap = _get_cmap('Set1')
     colors = [cmap(i) for i in np.linspace(0, 1, len(nuc_order))]
-    mpl.rcParams['axes.prop_cycle'] = cycler(color=colors)
     fig, axes = plt.subplots(
         nrows=1, subplot_kw={legend_bg_color_kw: 'white'}, **fig_kw)
+    axes.set_prop_cycle(cycler(color=colors))
     nuc_percent = defaultdict(lambda: defaultdict(int))
     for pos, count in tuple(counts.items()):
         max_depth = sum(tuple(count.values()))
@@ -403,7 +423,7 @@ def nucplot(positions, nucs, counts, filename, fig_kw):
     box = axes.get_position()
     axes.set_position([box.x0, box.y0, box.width, box.height])
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -432,7 +452,7 @@ def depthplot(lengths, filename, fig_kw):
     x = tuple(range(max_len + 1))
     axes.bar(x, [lengths[n] for n in x], color=(0.1, 0.6, 0.8))
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -448,7 +468,7 @@ def gcplot(positions, cycle_gc, filename, fig_kw):
     x1, x2, y1, y2 = axes.axis()
     axes.axis((x1, x2, 0, 100))
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -487,7 +507,7 @@ def gcdist(counts, filename, fig_kw):
                 [label for i, label in enumerate(labels)
                  if i in display] + ['Actual', 'Theoretical'])
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -510,7 +530,7 @@ def mbiasplot(positions, conv_dict, filename, fig_kw):
     x1, x2, y1, y2 = axes.axis()
     axes.axis((x1, x2, 0, 1))
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -524,14 +544,16 @@ def mbiasplot(positions, conv_dict, filename, fig_kw):
 def kmerplot(positions, counts, filename, top_kmers, fig_kw):
     all_kmers = [counts[k].keys() for k in sorted(counts.keys())]
     kmers = set(list(itertools.chain.from_iterable(all_kmers)))
+    if not kmers:
+        return
     kmer_len = len(tuple(kmers)[0])
     if not top_kmers:
         top_kmers = [None]
-    cmap = mpl.cm.get_cmap(name='Set1')
+    cmap = _get_cmap('Set1')
     colors = [cmap(i) for i in np.linspace(0, 1, len(top_kmers))]
-    mpl.rcParams['axes.prop_cycle'] = cycler(color=colors)
     fig, axes = plt.subplots(
         nrows=1, subplot_kw={legend_bg_color_kw: 'white'}, **fig_kw)
+    axes.set_prop_cycle(cycler(color=colors))
     kmer_percent = defaultdict(lambda: defaultdict(int))
     for pos, count in tuple(counts.items()):
         for kmer in kmers:
@@ -555,7 +577,7 @@ def kmerplot(positions, counts, filename, top_kmers, fig_kw):
     box = axes.get_position()
     axes.set_position([box.x0, box.y0, box.width * 0.9, box.height])
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -584,6 +606,8 @@ def adaptermerplot(positions, counts, adapters, filename, fig_kw):
     kmers = tuple(
         set(list(
             itertools.chain.from_iterable(all_kmers))).intersection(adapters))
+    if not kmers:
+        return
     kmer_len = len(tuple(kmers)[0])
     kmer_sums = Counter(
         dict(
@@ -592,11 +616,11 @@ def adaptermerplot(positions, counts, adapters, filename, fig_kw):
                 for kmer in kmers
             ])))
     top_kmers = [x[0] for x in kmer_sums.most_common(9)]
-    cmap = mpl.cm.get_cmap(name='Set1')
+    cmap = _get_cmap('Set1')
     colors = [cmap(i) for i in np.linspace(0, 1, len(top_kmers))]
-    mpl.rcParams['axes.prop_cycle'] = mpl.cycler(color=colors)
     fig, axes = plt.subplots(
         nrows=1, subplot_kw={legend_bg_color_kw: 'white'}, **fig_kw)
+    axes.set_prop_cycle(cycler(color=colors))
     kmer_percent = defaultdict(lambda: defaultdict(int))
     for pos, count in tuple(counts.items()):
         for kmer in kmers:
@@ -620,7 +644,7 @@ def adaptermerplot(positions, counts, adapters, filename, fig_kw):
     box = axes.get_position()
     axes.set_position([box.x0, box.y0, box.width * 0.9, box.height])
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
@@ -646,16 +670,16 @@ def adaptermerplot(positions, counts, adapters, filename, fig_kw):
 
 
 def mismatchplot(positions, counts, filename, fig_kw):
-    cmap = mpl.cm.get_cmap(name='Set1')
+    cmap = _get_cmap('Set1')
     colors = [cmap(i) for i in np.linspace(0, 1, 12)]
-    mpl.rcParams['axes.prop_cycle'] = mpl.cycler(color=colors)
     fig, axes = plt.subplots(
         nrows=1, subplot_kw={legend_bg_color_kw: 'white'}, **fig_kw)
+    axes.set_prop_cycle(cycler(color=colors))
     ref_alt = []
     for ref in ['C', 'G', 'A', 'T']:
         for alt in set(['C', 'G', 'A', 'T']) - set([ref]):
             axes.plot(positions, [
-                counts[ref][pos][alt] / sum(counts[ref][pos].values())
+                _mismatch_fraction(counts, ref, pos, alt)
                 for pos in positions
             ])
             ref_alt.append('>'.join([ref, alt]))
@@ -663,7 +687,7 @@ def mismatchplot(positions, counts, filename, fig_kw):
     box = axes.get_position()
     axes.set_position([box.x0, box.y0, box.width, box.height])
     axes.yaxis.grid(
-        visible=True, which='major', **{
+        True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })

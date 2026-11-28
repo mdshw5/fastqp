@@ -7,8 +7,8 @@ import argparse
 import itertools
 import math
 import time
-import shlex
-from fastqp import FastqReader, padbases, percentile, mean, bam_read_count, gc, window
+from fastqp import (FastqReader, padbases, percentile, mean, bam_read_count,
+                    gc, window, reverse_complement)
 from fastqp.plots import qualplot, qualdist, qualmap, nucplot, depthplot, gcplot, gcdist, kmerplot, mismatchplot, adaptermerplot
 from fastqp.adapters import all_adapter_sequences
 from collections import defaultdict
@@ -25,12 +25,42 @@ class Bunch(object):
         self.__dict__.update(adict)
 
 
+def _mismatch_events(stored_seq, ref, reverse, start, stop, leftlimit):
+    """ Yield (cycle, ref_base, alt_base) mismatches in original-read cycles.
+
+    ``stored_seq`` and ``ref`` are in the SAM/reference orientation. For
+    reverse-strand reads the stored sequence is reverse-complemented relative
+    to the original read, so a window of original-read cycles maps to the
+    opposite end of the stored sequence.
+    """
+    length = len(stored_seq)
+    if reverse:
+        window_start = 0 if stop is None else length - stop
+        window_stop = length - start
+        stored = stored_seq[window_start:window_stop][::-1]
+        ref_window = ref[window_start:window_stop][::-1]
+    else:
+        stored = stored_seq[start:stop]
+        ref_window = ref[start:stop]
+    for i, (base, ref_base) in enumerate(zip(stored, ref_window)):
+        if base != ref_base:
+            yield leftlimit + i, ref_base, base
+
+
 def run(arguments):
     """ read FASTQ or SAM and tabulate basic metrics
     arguments is a dictionary so that we can call this as a function """
-    arguments['input'] = argparse.FileType('r')(arguments['input'])
-    arguments['text'] = argparse.FileType('w')(arguments['text'])
+    if arguments['input'] == '-':
+        arguments['input'] = sys.stdin
+    else:
+        try:
+            arguments['input'] = open(arguments['input'], 'r')
+        except OSError as exc:
+            sys.exit("%s\n" % exc)
     args = Bunch(arguments)  # convert back to an argparse namespace
+    # keep programmatic run({...}) callers working when new options are added
+    if not hasattr(args, 'ignore_qcfail'):
+        args.ignore_qcfail = False
     time_start = time.time()
     if args.input.name != '<stdin>':
         bsize = os.path.getsize(args.input.name)
@@ -64,6 +94,8 @@ def run(arguments):
                 est_counter += 1
                 if est_counter == 10000:
                     break
+            if not sample_binsizes:
+                sys.exit("The input file appears empty. Please check the file for data.")
             mean_bentry = mean(sample_binsizes)
             mean_len = mean(sample_lengths)
             est_nlines = int(bsize / mean_bentry)
@@ -80,6 +112,8 @@ def run(arguments):
                 est_counter += 1
                 if est_counter == 10000:
                     break
+            if not sample_binsizes:
+                sys.exit("The input file appears empty. Please check the file for data.")
             mean_bentry = mean(sample_binsizes)
             mean_len = mean(sample_lengths)
             est_nlines = int(bsize / mean_bentry)
@@ -89,7 +123,11 @@ def run(arguments):
                                                                                      len=mean_len,
                                                                                      est=est_nlines))
     elif ext == '.bam':
-        est_nlines = sum(bam_read_count(args.input.name))
+        try:
+            est_nlines = sum(bam_read_count(args.input.name))
+        except OSError:
+            sys.exit("BAM support requires 'samtools' to be installed and "
+                     "available on PATH.\n")
         if not args.quiet:
             sys.stderr.write(
                 "{est:,} reads in input file.\n".format(est=est_nlines))
@@ -103,9 +141,8 @@ def run(arguments):
         else:
             sys.stderr.write(
                 "Gzipped file detected. Reading file to determine bin size (-s).\n")
-            p1 = Popen(shlex.split('gzip -dc %s' %
-                                   args.input.name), stdout=PIPE)
-            p2 = Popen(shlex.split('wc -l'), stdin=p1.stdout, stdout=PIPE)
+            p1 = Popen(['gzip', '-dc', args.input.name], stdout=PIPE)
+            p2 = Popen(['wc', '-l'], stdin=p1.stdout, stdout=PIPE)
             est_nlines, _ = p2.communicate()
             est_nlines = int(est_nlines) // 4
             if not args.quiet:
@@ -152,50 +189,55 @@ def run(arguments):
                       'T': defaultdict(lambda: defaultdict(int))}
 
     if args.count_duplicates:
+        n = 1
+        if not args.quiet:
+            sys.stderr.write("--count-duplicates requires a full-file scan; "
+                             "sampling disabled.\n")
         try:
-            from pybloom import ScalableBloomFilter
-            bloom_filter = ScalableBloomFilter(
-                mode=ScalableBloomFilter.SMALL_SET_GROWTH)
+            from pybloom_live import ScalableBloomFilter
         except ImportError:
-            sys.exit("--count-duplicates option requires 'pybloom' package.\n")
+            try:
+                from pybloom import ScalableBloomFilter
+            except ImportError:
+                sys.exit("--count-duplicates requires the optional 'pybloom-live' "
+                         "package:\n    pip install 'fastqp[duplicates]'\n")
+        bloom_filter = ScalableBloomFilter(
+            mode=ScalableBloomFilter.SMALL_SET_GROWTH)
 
     duplicates = 0
     percent_complete = 10
-    reads = infile.subsample(n)
+    start = args.leftlimit - 1
+    stop = args.rightlimit if args.rightlimit > 0 else None
+    if (args.aligned_only or args.unaligned_only or args.ignore_qcfail) \
+            and not isinstance(infile, Reader):
+        if not args.quiet:
+            sys.stderr.write("--aligned-only, --unaligned-only and --ignore-qcfail "
+                             "only apply to SAM/BAM input; ignoring for FASTQ.\n")
+    reads = itertools.islice(infile, 0, None, n)
 
     for read in reads:
+        stored_seq = None
         if isinstance(read, Sam):
+            if args.ignore_qcfail and not read.passing:
+                continue
             if args.aligned_only and not read.mapped:
                 continue
             elif args.unaligned_only and read.mapped:
                 continue
+            stored_seq = read.seq
             if read.reverse:
-                seq = read.seq[::-1]
+                seq = reverse_complement(stored_seq)
                 qual = read.qual[::-1]
             else:
-                seq = read.seq
+                seq = stored_seq
                 qual = read.qual
         else:
             seq = read.seq
             qual = read.qual
 
-        # Set up limits
-        if (args.leftlimit == 1) and (args.rightlimit < 0):
-            pass
-        elif (args.leftlimit >= 1) and (args.rightlimit > 0):
-            try:
-                seq = seq[args.leftlimit - 1:args.rightlimit]
-                qual = qual[args.leftlimit - 1:args.rightlimit]
-            except IndexError:
-                act_nlines += n
-                continue
-        elif (args.leftlimit > 1) and (args.rightlimit < 0):
-            try:
-                seq = seq[args.leftlimit - 1:]
-                qual = qual[args.leftlimit - 1:]
-            except IndexError:
-                act_nlines += n
-                continue
+        # Apply the left/right cycle limits in original-read orientation
+        seq = seq[start:stop]
+        qual = qual[start:stop]
         if len(seq) == 0:
             act_nlines += n
             continue
@@ -218,12 +260,13 @@ def run(arguments):
         if isinstance(read, Sam) and read.mapped:
             try:
                 ref = read.parse_md()
-                for i, (s, r) in enumerate(zip(seq, ref)):
-                    if s != r:
-                        try:
-                            cycle_mismatch[r][args.leftlimit + i][s] += 1
-                        except KeyError:
-                            pass
+                for cycle, ref_base, alt_base in _mismatch_events(
+                        stored_seq, ref, read.reverse, start, stop,
+                        args.leftlimit):
+                    try:
+                        cycle_mismatch[ref_base][cycle][alt_base] += 1
+                    except KeyError:
+                        pass
             except KeyError:
                 pass
 
@@ -237,7 +280,14 @@ def run(arguments):
                 percent_complete += 10
         act_nlines += n
 
+    if act_nlines == 0:
+        sys.exit("No reads were analysed (empty input or all reads filtered). "
+                 "Please check the input and filters.\n")
+
     positions = [k for k in sorted(cycle_qual.keys())]
+    if not positions:
+        sys.exit("No cycles remained after applying the left/right cycle "
+                 "limits. Check the input read lengths and -ll/-rl.\n")
     depths = [read_len[k] for k in sorted(read_len.keys())]
 
     basecalls = [cycle_nuc[k].keys() for k in sorted(cycle_nuc.keys())]
@@ -290,6 +340,13 @@ def run(arguments):
             pg = 0  # https://github.com/mdshw5/fastqp/issues/26
         pos_gc.append(pg)
 
+    # Open the text output only after the analysis succeeded, so an invalid or
+    # empty input cannot truncate an existing output file.
+    if args.text == '-':
+        args.text = sys.stdout
+    else:
+        args.text = open(args.text, 'w')
+
     # see http://vita.had.co.nz/papers/tidy-data.pdf
     args.text.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
         row=sample_name, column='reads', pos='None', value=act_nlines))
@@ -319,10 +376,10 @@ def run(arguments):
             args.text.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
                                                                            column=base, pos=position,
                                                                            value=cycle_nuc[position][base]))
-    for position in positions:
+    for i, position in enumerate(positions):
         args.text.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
                                                                        column='pos_gc', pos=position,
-                                                                       value=pos_gc[position - 1]))
+                                                                       value=pos_gc[i]))
     for i in range(101):
         args.text.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
                                                                        column='read_gc', pos=i,
@@ -375,20 +432,16 @@ def main(ext_args=None):
         'input', type=str, help="input file (one of .sam, .bam, .fq, or .fastq(.gz) or stdin (-))")
     parser.add_argument('-q', '--quiet', action="store_true", default=False,
                         help="do not print any messages (default: %(default)s)")
-    parser.add_argument('-s', '--binsize', type=int,
-                        help='number of reads to bin for sampling (default: auto)')
     parser.add_argument('-a', '--name', type=str,
                         help='sample name identifier for text and graphics output (default: input file name)')
-    parser.add_argument('-n', '--nreads', type=int, default=2000000,
-                        help='number of reads sample from input (default: %(default)s)')
     parser.add_argument('-p', '--base-probs', type=str, default='0.25,0.25,0.25,0.25,0.1',
-                        help='probabilites for observing A,T,C,G,N in reads (default: %(default)s)')
+                        help='probabilities for observing A,T,C,G,N in reads (default: %(default)s)')
     parser.add_argument('-k', '--kmer', type=int, default=5, choices=range(2, 8),
-                        help='length of kmer for over-repesented kmer counts (default: %(default)s)')
+                        help='length of kmer for over-represented kmer counts (default: %(default)s)')
     parser.add_argument('-o', '--output', type=str, default='fastqp_figures',
-                        help="base name for output figures (default: %(default)s)")
+                        help="base name for the output ZIP of figures (default: %(default)s)")
     parser.add_argument('-e', '--text', type=str, default='-',
-                        help="file name for text output (default: %(default)s)")
+                        help="file name for tidy text output, or - for stdout (default: %(default)s)")
     parser.add_argument('-t', '--type', type=str, default=None,
                         choices=['fastq', 'gz', 'sam', 'bam'], help="file type (default: auto)")
     parser.add_argument('-ll', '--leftlimit', type=int, default=1,
@@ -398,13 +451,23 @@ def main(ext_args=None):
     parser.add_argument('-mq', '--median-qual', type=int, default=30,
                         help="median quality threshold for failing QC (default: %(default)s)")
 
+    sampling_group = parser.add_mutually_exclusive_group()
+    sampling_group.add_argument('-s', '--binsize', type=int,
+                                help='number of reads to bin for sampling (default: auto)')
+    sampling_group.add_argument('-n', '--nreads', type=int, default=2000000,
+                                help='number of reads sample from input (default: %(default)s)')
+    sampling_group.add_argument('-d', '--count-duplicates', action="store_true", default=False,
+                                help="calculate sequence duplication rate; disables sampling and "
+                                     "scans the whole file (default: %(default)s)")
+
     align_group = parser.add_mutually_exclusive_group()
     align_group.add_argument('--aligned-only', action="store_true",
                              default=False, help="only aligned reads (default: %(default)s)")
     align_group.add_argument('--unaligned-only', action="store_true",
                              default=False, help="only unaligned reads (default: %(default)s)")
-    parser.add_argument('-d', '--count-duplicates', action="store_true", default=False,
-                        help="calculate sequence duplication rate (default: %(default)s)")
+    parser.add_argument('--ignore-qcfail', action="store_true", default=False,
+                        help="skip reads flagged as vendor QC fail (SAM/BAM FLAG 0x200; "
+                             "no effect on FASTQ) (default: %(default)s)")
 
     if ext_args:
         args = parser.parse_args(ext_args)
