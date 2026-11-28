@@ -1,2 +1,1 @@
--e git+http://github.com/jaybaird/python-bloomfilter.git#egg=pybloom
 -e .

@@ -6,54 +6,105 @@ on:
     tags: ['*']
   pull_request:
     branches: [ master ]
+  workflow_dispatch:
 
 jobs:
   test:
     name: Test on Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.8', '3.10', '3.11']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y libatlas-base-dev liblapack-dev gfortran
-      - name: Cache pip
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest
+          pip install -e '.[duplicates]' pytest build twine
       - name: Run tests
-        run: pytest --doctest-modules fastqp/__init__.py tests
+        run: python -m pytest
+      - name: CLI smoke test
+        run: |
+          python tests/generate_test_data.py
+          fastqp example.fastq -o fastqp_figures -e fastqp_stats.tsv -q
+          python - <<'PY'
+          import zipfile
+
+          with zipfile.ZipFile('fastqp_figures.zip') as zf:
+              names = zf.namelist()
+          assert len(names) == 9, names
+          assert 'quality_score_quantiles.png' in names
+          assert 'cycle_specific_potiential_adapter_kmers.png' in names
+
+          with open('fastqp_stats.tsv') as fh:
+              lines = fh.read().splitlines()
+          assert lines[0].split('\t')[:3] == ['example.fastq', 'reads', 'None'], lines[0]
+          PY
+      - name: Verify repository layout
+        run: test -z "$(git submodule status)"
+      - name: Build distributions
+        run: |
+          python -m build
+          twine check dist/*
+
+  min-dependencies:
+    name: Test minimum dependency versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Install minimum dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install 'numpy==1.23.5' 'scipy==1.9.3' 'matplotlib==3.5.3' \
+                      'simplesam==0.1.4.2' six cycler pytest 'pybloom-live>=4'
+          pip install --no-deps -e .
+      - name: Run tests
+        run: python -m pytest
+      - name: CLI smoke test with minimum matplotlib
+        run: |
+          python tests/generate_test_data.py
+          python -m fastqp.cli example.fastq -o min_deps_figures -e min_deps.tsv -q
+          python - <<'PY'
+          import zipfile
+
+          with zipfile.ZipFile('min_deps_figures.zip') as zf:
+              assert len(zf.namelist()) == 9, zf.namelist()
+          PY
 
   publish:
     name: Publish to PyPI
     if: startsWith(github.ref, 'refs/tags/')
-    needs: test
+    needs: [test, min-dependencies]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: '3.12'
       - name: Install build tools
         run: |
-          python -m pip install --upgrade pip setuptools wheel build
+          python -m pip install --upgrade pip setuptools wheel build twine
+      - name: Verify version matches tag
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION=$(sed -n "s/^__version__ = ['\"]\(.*\)['\"]$/\1/p" fastqp/__init__.py)
+          echo "tag=$TAG package=$VERSION"
+          test "$TAG" = "$VERSION"
       - name: Build distributions
         run: |
           python -m build
+          twine check dist/*
       - name: Publish
-        uses: pypa/gh-action-pypi-publish@v1.5.1
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}

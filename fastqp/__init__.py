@@ -4,6 +4,9 @@ Classes and functions for quality assessment of FASTQ and SAM format NGS reads
 """
 
 from __future__ import division
+
+__version__ = "0.3.6"
+
 import sys
 import os
 import re
@@ -58,7 +61,7 @@ class Gzip(object):
         self.stream.write(string.encode('utf-8'))
 
     def read(self, string):
-        self.stream.read(string)
+        return self.stream.read(string)
 
     def close(self):
         self.__exit__()
@@ -484,6 +487,27 @@ def gc(seq):
     g = seq.count('G')
     c = seq.count('C')
     return int((g + c) / len(seq) * 100)
+
+
+# IUPAC nucleotide complements, including the ambiguity codes supported by fastqp
+_COMPLEMENT = str.maketrans(
+    'ACGTUNMRWSYKVHDBacgtunmrwsykvhdb',
+    'TGCAANKYWSRMBDHVtgcaankywsrmbdhv')
+
+
+def reverse_complement(seq):
+    """ Return the reverse complement of a nucleotide sequence.
+
+    Handles the IUPAC ambiguity codes (NMRWSYKVHDB).
+
+    >>> reverse_complement('ACGT')
+    'ACGT'
+    >>> reverse_complement('ACGTN')
+    'NACGT'
+    >>> reverse_complement('AACCGGTTAACC')
+    'GGTTAACCGGTT'
+    """
+    return seq.translate(_COMPLEMENT)[::-1]
 
 
 def padbases(bases):
