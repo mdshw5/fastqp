@@ -11,6 +11,7 @@ import zipfile
 
 import pytest
 
+from generate_test_data import write_fastq
 from fastqp import __version__
 from fastqp.cli import (JSON_SCHEMA_VERSION, QC_FAIL_EXIT_CODE,
                         _mismatch_events, analyze, main, run)
@@ -599,3 +600,141 @@ def test_invalid_qc_config_rejected(example_fastq, tmp_path, monkeypatch, conten
         main([str(example_fastq), '-o', 'figs', '-e', 'out.tsv',
               '--qc-config', str(cfg), '-q'])
     assert expected in str(excinfo.value.code).lower()
+
+
+def test_single_file_header_option(example_fastq, tmp_path, monkeypatch):
+    tsv_path = tmp_path / 'out.tsv'
+    _run([str(example_fastq), '-o', 'figs', '-e', str(tsv_path),
+          '--header', '-q'], tmp_path, monkeypatch)
+    lines = tsv_path.read_text().splitlines()
+    assert lines[0] == 'sample\tobservation\tcycle\tvalue'
+    assert lines[1].startswith('%s\treads\tNone\t200' % example_fastq)
+
+
+def test_batch_multiple_inputs_and_combined_tsv(tmp_path, monkeypatch):
+    fq1 = tmp_path / 'sample_a.fastq'
+    fq2 = tmp_path / 'sample_b.fastq'
+    sam = _write_sam(tmp_path / 'sample_c.sam')
+    write_fastq(str(fq1), n=40, read_len=30, seed=1)
+    write_fastq(str(fq2), n=60, read_len=30, seed=2)
+
+    out_dir = tmp_path / 'batch_out'
+    combined = tmp_path / 'combined.tsv'
+    _run([str(fq1), str(fq2), str(sam), '-o', str(out_dir),
+          '-e', str(out_dir), '-j', str(out_dir),
+          '--combined', str(combined), '--header', '-q'],
+         tmp_path, monkeypatch)
+
+    for sample, expected_pngs, expected_reads in (
+        ('sample_a', 9, 40),
+        ('sample_b', 9, 60),
+        ('sample_c', 10, 4),
+    ):
+        with zipfile.ZipFile(str(out_dir / (sample + '.zip'))) as archive:
+            assert len(archive.namelist()) == expected_pngs
+        tsv_lines = (out_dir / (sample + '.tsv')).read_text().splitlines()
+        assert tsv_lines[0] == 'sample\tobservation\tcycle\tvalue'
+        assert tsv_lines[1] == '%s\treads\tNone\t%d' % (sample, expected_reads)
+        payload = json.loads((out_dir / (sample + '.fastqp.json')).read_text())
+        assert payload['sample'] == sample
+        assert payload['reads'] == expected_reads
+
+    combined_lines = combined.read_text().splitlines()
+    assert combined_lines[0] == 'sample\tobservation\tcycle\tvalue'
+    reads_rows = [
+        line.split('\t') for line in combined_lines[1:]
+        if line.split('\t')[1] == 'reads'
+    ]
+    assert reads_rows == [
+        ['sample_a', 'reads', 'None', '40'],
+        ['sample_b', 'reads', 'None', '60'],
+        ['sample_c', 'reads', 'None', '4'],
+    ]
+
+
+def test_batch_manifest_with_custom_names_and_comments(tmp_path, monkeypatch):
+    dir1 = tmp_path / 'lane1'
+    dir2 = tmp_path / 'lane2'
+    dir1.mkdir()
+    dir2.mkdir()
+    fq1 = dir1 / 'reads.fastq'
+    fq2 = dir2 / 'reads.fastq'
+    write_fastq(str(fq1), n=25, read_len=25, seed=3)
+    write_fastq(str(fq2), n=35, read_len=25, seed=4)
+
+    manifest = tmp_path / 'samples.tsv'
+    manifest.write_text(
+        '# comment line\n'
+        '\n'
+        '%s\tctrl_1\n'
+        '%s\ttrt_1\n' % (fq1, fq2)
+    )
+    out_dir = tmp_path / 'manifest_out'
+    _run(['--manifest', str(manifest), '-o', str(out_dir), '-q'],
+         tmp_path, monkeypatch)
+
+    assert (out_dir / 'ctrl_1.zip').exists()
+    assert (out_dir / 'trt_1.zip').exists()
+    assert (out_dir / 'ctrl_1.tsv').exists()
+    assert (out_dir / 'trt_1.tsv').exists()
+
+
+def test_batch_validation_errors(tmp_path, monkeypatch):
+    fq1 = tmp_path / 'a.fastq'
+    fq2 = tmp_path / 'b.fastq'
+    write_fastq(str(fq1), n=10, read_len=20, seed=1)
+    write_fastq(str(fq2), n=10, read_len=20, seed=2)
+    monkeypatch.chdir(tmp_path)
+
+    # No inputs at all
+    with pytest.raises(SystemExit) as excinfo:
+        main(['-q'])
+    assert 'input' in str(excinfo.value.code).lower()
+
+    # Stdin in batch
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fq1), '-', '-q'])
+    assert 'batch' in str(excinfo.value.code).lower()
+
+    # -a/--name in batch
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fq1), str(fq2), '-a', 'shared', '-q'])
+    assert 'batch' in str(excinfo.value.code).lower()
+
+    # Duplicate sample names from different directories
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    dup = sub / 'a.fastq'
+    write_fastq(str(dup), n=10, read_len=20, seed=5)
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fq1), str(dup), '-o', str(tmp_path / 'out'), '-q'])
+    assert 'duplicate' in str(excinfo.value.code).lower()
+
+    # Stdout per-sample text/json rejected in batch
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fq1), str(fq2), '-e', '-', '-q'])
+    assert 'combined' in str(excinfo.value.code).lower()
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fq1), str(fq2), '-j', '-', '-q'])
+    assert 'directory' in str(excinfo.value.code).lower()
+
+
+def test_batch_fail_on_qc_processes_all_samples_before_exiting(tmp_path, monkeypatch):
+    fq_small = tmp_path / 'small.fastq'
+    fq_large = tmp_path / 'large.fastq'
+    write_fastq(str(fq_small), n=20, read_len=20, seed=1)
+    write_fastq(str(fq_large), n=80, read_len=20, seed=2)
+
+    out_dir = tmp_path / 'qc_batch'
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fq_small), str(fq_large), '-o', str(out_dir),
+              '-j', str(out_dir), '--min-reads', '50', '-mq', '0',
+              '--kmer-slope', '1000', '--fail-on-qc', '-q'])
+    assert excinfo.value.code == QC_FAIL_EXIT_CODE
+    # Both samples were fully processed and written
+    small_json = json.loads((out_dir / 'small.fastqp.json').read_text())
+    large_json = json.loads((out_dir / 'large.fastqp.json').read_text())
+    assert small_json['qc']['status'] == 'fail'
+    assert large_json['qc']['status'] == 'pass'
+    assert (out_dir / 'large.zip').exists()
