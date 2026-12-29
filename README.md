@@ -45,6 +45,9 @@ Usage
 usage: fastqp [-h] [-q] [-a NAME] [-p BASE_PROBS] [-k {2,3,4,5,6,7}]
               [-o OUTPUT] [-e TEXT] [-j JSON] [-t {fastq,gz,sam,bam}]
               [-ll LEFTLIMIT] [-rl RIGHTLIMIT] [-mq MEDIAN_QUAL]
+              [--kmer-slope KMER_SLOPE] [--kmer-pvalue KMER_PVALUE]
+              [--max-dup-rate MAX_DUP_RATE] [--min-reads MIN_READS]
+              [--min-q30-rate MIN_Q30_RATE] [--qc-config FILE] [--fail-on-qc]
               [-s BINSIZE | -n NREADS | -d]
               [--aligned-only | --unaligned-only] [--ignore-qcfail]
               input
@@ -82,6 +85,25 @@ options:
                         rightmost cycle limit (-1 for none) (default: -1)
   -mq MEDIAN_QUAL, --median-qual MEDIAN_QUAL
                         median quality threshold for failing QC (default: 30)
+  --kmer-slope KMER_SLOPE
+                        minimum absolute slope for flagging non-uniform k-mers
+                        (default: 2.0)
+  --kmer-pvalue KMER_PVALUE
+                        maximum p-value for flagging non-uniform k-mers
+                        (default: 0.05)
+  --max-dup-rate MAX_DUP_RATE
+                        maximum allowed duplication rate in [0, 1] when -d is
+                        enabled (default: None)
+  --min-reads MIN_READS
+                        minimum analysed read count required to pass QC
+                        (default: None)
+  --min-q30-rate MIN_Q30_RATE
+                        minimum fraction of bases with Phred score >= 30 in
+                        [0, 1] (default: None)
+  --qc-config FILE      JSON file of QC thresholds (explicit CLI flags take
+                        precedence)
+  --fail-on-qc          exit with status 3 if any enabled QC check fails
+                        (default: False)
   -s BINSIZE, --binsize BINSIZE
                         number of reads to bin for sampling (default: auto)
   -n NREADS, --nreads NREADS
@@ -161,6 +183,35 @@ Output
   ```bash
   fastqp sample1.fastq.gz -a sample1 -j sample1.fastqp.json -o sample1_figures
   ```
+
+QC thresholds and exit codes
+----------------------------
+
+QC thresholds can be passed on the command line or via `--qc-config FILE`
+(a JSON object; explicit CLI flags override values from the config file):
+
+```json
+{
+  "median_qual": 30,
+  "kmer_slope": 2.0,
+  "kmer_pvalue": 0.05,
+  "max_dup_rate": 0.3,
+  "min_reads": 1000,
+  "min_q30_rate": 0.8
+}
+```
+
+By default, QC threshold violations emit warnings to stderr and record
+`"status": "fail"` in the JSON `qc` block while exiting `0`. Pass
+`--fail-on-qc` to gate pipelines on QC status (all outputs are still written
+before exiting):
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Success (or QC warning without `--fail-on-qc`) |
+| `1` | Input, configuration, or runtime error |
+| `2` | Invalid command-line arguments |
+| `3` | QC threshold failure with `--fail-on-qc` |
 
 `-d/--count-duplicates` scans the entire input file (sampling is disabled) and
 requires the `duplicates` extra described above. Note that the

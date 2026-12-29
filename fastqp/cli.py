@@ -26,6 +26,16 @@ from fastqp.plots import (adaptermerplot, depthplot, gcdist, gcplot, kmerplot,
                           mismatchplot, nucplot, qualdist, qualmap, qualplot)
 
 JSON_SCHEMA_VERSION = 1
+QC_FAIL_EXIT_CODE = 3
+
+DEFAULT_QC_THRESHOLDS = {
+    'median_qual': 30.0,
+    'kmer_slope': 2.0,
+    'kmer_pvalue': 0.05,
+    'max_dup_rate': None,
+    'min_reads': None,
+    'min_q30_rate': None,
+}
 
 
 class Bunch:
@@ -113,12 +123,72 @@ def _mismatch_events(stored_seq, ref, reverse, start, stop, leftlimit):
             yield leftlimit + i, ref_base, base
 
 
+def _is_real_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def resolve_qc_thresholds(args):
+    """Resolve and validate QC thresholds (CLI flag > --qc-config > default)."""
+    thresholds = dict(DEFAULT_QC_THRESHOLDS)
+    qc_config_path = getattr(args, 'qc_config', None)
+    if qc_config_path is not None:
+        try:
+            with open(qc_config_path, 'r') as fh:
+                loaded = json.load(fh)
+        except OSError as exc:
+            sys.exit("Unable to read --qc-config file: %s\n" % exc)
+        except ValueError as exc:
+            sys.exit("Invalid JSON in --qc-config file %s: %s\n" % (qc_config_path, exc))
+        if not isinstance(loaded, dict):
+            sys.exit("--qc-config must contain a JSON object mapping threshold names to values.\n")
+        unknown = sorted(set(loaded.keys()) - set(DEFAULT_QC_THRESHOLDS.keys()))
+        if unknown:
+            sys.exit("Unknown key(s) in --qc-config: %s. Valid keys: %s.\n" % (
+                ', '.join(unknown), ', '.join(sorted(DEFAULT_QC_THRESHOLDS.keys()))))
+        thresholds.update(loaded)
+
+    for key in DEFAULT_QC_THRESHOLDS:
+        cli_val = getattr(args, key, None)
+        if cli_val is not None:
+            thresholds[key] = cli_val
+
+    if not _is_real_number(thresholds['median_qual']) or thresholds['median_qual'] < 0:
+        sys.exit("QC threshold 'median_qual' must be a non-negative number.\n")
+    thresholds['median_qual'] = float(thresholds['median_qual'])
+
+    if not _is_real_number(thresholds['kmer_slope']) or thresholds['kmer_slope'] < 0:
+        sys.exit("QC threshold 'kmer_slope' must be a non-negative number.\n")
+    thresholds['kmer_slope'] = float(thresholds['kmer_slope'])
+
+    if not _is_real_number(thresholds['kmer_pvalue']) or not (0 < thresholds['kmer_pvalue'] <= 1):
+        sys.exit("QC threshold 'kmer_pvalue' must be a number in (0, 1].\n")
+    thresholds['kmer_pvalue'] = float(thresholds['kmer_pvalue'])
+
+    for rate_key in ('max_dup_rate', 'min_q30_rate'):
+        val = thresholds[rate_key]
+        if val is not None:
+            if not _is_real_number(val) or not (0 <= val <= 1):
+                sys.exit("QC threshold '%s' must be a number in [0, 1].\n" % rate_key)
+            thresholds[rate_key] = float(val)
+
+    min_reads = thresholds['min_reads']
+    if min_reads is not None:
+        if isinstance(min_reads, bool) or not isinstance(min_reads, int) or min_reads < 0:
+            sys.exit("QC threshold 'min_reads' must be a non-negative integer.\n")
+
+    return thresholds
+
+
 def _normalize_args(arguments):
     """Copy a CLI argument dictionary and apply backwards-compatible defaults."""
     data = dict(arguments)
     data.setdefault('ignore_qcfail', False)
     data.setdefault('json', None)
     data.setdefault('text', None)
+    data.setdefault('qc_config', None)
+    data.setdefault('fail_on_qc', False)
+    for key in DEFAULT_QC_THRESHOLDS:
+        data.setdefault(key, None)
     return Bunch(data)
 
 
@@ -126,6 +196,7 @@ def analyze(arguments):
     """Analyze a single FASTQ/SAM/BAM input and return an ``AnalysisResult``."""
     args = _normalize_args(arguments)
     priors = _parse_base_probs(args.base_probs)
+    qc_thresholds = resolve_qc_thresholds(args)
 
     if (args.leftlimit > 0) and (args.rightlimit > 0):
         if args.rightlimit < args.leftlimit:
@@ -145,13 +216,13 @@ def analyze(arguments):
 
     time_start = time.time()
     try:
-        return _analyze_stream(input_fh, args, priors, time_start)
+        return _analyze_stream(input_fh, args, priors, qc_thresholds, time_start)
     finally:
         if owns_input and not input_fh.closed:
             input_fh.close()
 
 
-def _analyze_stream(input_fh, args, priors, time_start):
+def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
     if input_fh.name != '<stdin>':
         bsize = os.path.getsize(input_fh.name)
 
@@ -425,7 +496,7 @@ def _analyze_stream(input_fh, args, priors, time_start):
         )
         if len(kmer_counts) >= 2:
             slope, _, _, p_value, _ = stats.linregress(*zip(*kmer_counts))
-            if abs(slope) > 2 and p_value < 0.05:
+            if abs(slope) > qc_thresholds['kmer_slope'] and p_value < qc_thresholds['kmer_pvalue']:
                 bad_kmers.append((kmer, slope, p_value))
     bad_kmers = sorted(bad_kmers, key=lambda x: x[2])[:10]
 
@@ -455,16 +526,19 @@ def _analyze_stream(input_fh, args, priors, time_start):
         'aligned_only': bool(args.aligned_only),
         'unaligned_only': bool(args.unaligned_only),
         'ignore_qcfail': bool(args.ignore_qcfail),
+        'qc_thresholds': dict(qc_thresholds),
     }
 
     qc_checks = {
         'median_qual': {
             'value': median_qual,
-            'threshold': args.median_qual,
-            'status': 'fail' if median_qual < args.median_qual else 'pass',
+            'threshold': qc_thresholds['median_qual'],
+            'status': 'fail' if median_qual < qc_thresholds['median_qual'] else 'pass',
         },
         'kmers': {
             'count': len(bad_kmers),
+            'slope_threshold': qc_thresholds['kmer_slope'],
+            'pvalue_threshold': qc_thresholds['kmer_pvalue'],
             'flagged': [
                 {'kmer': kmer, 'slope': float(slope), 'p_value': float(p_value)}
                 for kmer, slope, p_value in bad_kmers
@@ -477,10 +551,64 @@ def _analyze_stream(input_fh, args, priors, time_start):
         qc_warnings.append(
             "KmerWarning: kmer %s has a non-uniform profile (slope = %s, p = %s)." % kmer
         )
-    if median_qual < args.median_qual:
+    if median_qual < qc_thresholds['median_qual']:
         qc_warnings.append(
             "QualityWarning: median base quality score is %s." % median_qual
         )
+
+    if qc_thresholds['min_reads'] is not None:
+        min_reads = qc_thresholds['min_reads']
+        passed = act_nlines >= min_reads
+        qc_checks['min_reads'] = {
+            'value': act_nlines,
+            'threshold': min_reads,
+            'status': 'pass' if passed else 'fail',
+        }
+        if not passed:
+            qc_warnings.append(
+                "ReadsWarning: analysed read count %d is below threshold %d." % (
+                    act_nlines, min_reads)
+            )
+
+    if qc_thresholds['min_q30_rate'] is not None:
+        min_q30 = qc_thresholds['min_q30_rate']
+        passed = q30_rate >= min_q30
+        qc_checks['min_q30_rate'] = {
+            'value': round(q30_rate, 6),
+            'threshold': min_q30,
+            'status': 'pass' if passed else 'fail',
+        }
+        if not passed:
+            qc_warnings.append(
+                "Q30Warning: Q30 base fraction %.4f is below threshold %.4f." % (
+                    q30_rate, min_q30)
+            )
+
+    if qc_thresholds['max_dup_rate'] is not None:
+        max_dup = qc_thresholds['max_dup_rate']
+        if args.count_duplicates:
+            dup_rate = duplicates / act_nlines
+            passed = dup_rate <= max_dup
+            qc_checks['max_dup_rate'] = {
+                'value': dup_rate,
+                'threshold': max_dup,
+                'status': 'pass' if passed else 'fail',
+            }
+            if not passed:
+                qc_warnings.append(
+                    "DuplicateWarning: duplication rate %.4f exceeds threshold %.4f." % (
+                        dup_rate, max_dup)
+                )
+        else:
+            qc_checks['max_dup_rate'] = {
+                'value': None,
+                'threshold': max_dup,
+                'status': 'skipped',
+            }
+            if not args.quiet:
+                sys.stderr.write(
+                    "Note: --max-dup-rate requires -d/--count-duplicates; check skipped.\n"
+                )
 
     elapsed = time.time() - time_start
     return AnalysisResult(
@@ -506,7 +634,7 @@ def _analyze_stream(input_fh, args, priors, time_start):
         median_qual=median_qual,
         mean_gc=mean_gc,
         q30_rate=q30_rate,
-        median_qual_threshold=args.median_qual,
+        median_qual_threshold=qc_thresholds['median_qual'],
         elapsed=elapsed,
         qc_checks=qc_checks,
         qc_warnings=qc_warnings,
@@ -688,6 +816,8 @@ def run(arguments):
     write_figures(result, args.output)
     result.elapsed = time.time() - time_start
     emit_summary(result, quiet=args.quiet)
+    if args.fail_on_qc and result.qc_status == 'fail':
+        sys.exit(QC_FAIL_EXIT_CODE)
     return result
 
 
@@ -718,8 +848,22 @@ def build_parser():
                         help="leftmost cycle limit (default: %(default)s)")
     parser.add_argument('-rl', '--rightlimit', type=int, default=-1,
                         help="rightmost cycle limit (-1 for none) (default: %(default)s)")
-    parser.add_argument('-mq', '--median-qual', type=int, default=30,
-                        help="median quality threshold for failing QC (default: %(default)s)")
+    parser.add_argument('-mq', '--median-qual', type=float, default=None,
+                        help="median quality threshold for failing QC (default: 30)")
+    parser.add_argument('--kmer-slope', type=float, default=None,
+                        help="minimum absolute slope for flagging non-uniform k-mers (default: 2.0)")
+    parser.add_argument('--kmer-pvalue', type=float, default=None,
+                        help="maximum p-value for flagging non-uniform k-mers (default: 0.05)")
+    parser.add_argument('--max-dup-rate', type=float, default=None,
+                        help="maximum allowed duplication rate in [0, 1] when -d is enabled (default: None)")
+    parser.add_argument('--min-reads', type=int, default=None,
+                        help="minimum analysed read count required to pass QC (default: None)")
+    parser.add_argument('--min-q30-rate', type=float, default=None,
+                        help="minimum fraction of bases with Phred score >= 30 in [0, 1] (default: None)")
+    parser.add_argument('--qc-config', type=str, default=None, metavar='FILE',
+                        help="JSON file of QC thresholds (explicit CLI flags take precedence)")
+    parser.add_argument('--fail-on-qc', action="store_true", default=False,
+                        help="exit with status 3 if any enabled QC check fails (default: %(default)s)")
 
     sampling_group = parser.add_mutually_exclusive_group()
     sampling_group.add_argument('-s', '--binsize', type=int,
