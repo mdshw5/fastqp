@@ -43,8 +43,9 @@ Usage
 
 ```
 usage: fastqp [-h] [-q] [-a NAME] [-p BASE_PROBS] [-k {2,3,4,5,6,7}]
-              [-o OUTPUT] [-e TEXT] [-t {fastq,gz,sam,bam}] [-ll LEFTLIMIT]
-              [-rl RIGHTLIMIT] [-mq MEDIAN_QUAL] [-s BINSIZE | -n NREADS | -d]
+              [-o OUTPUT] [-e TEXT] [-j JSON] [-t {fastq,gz,sam,bam}]
+              [-ll LEFTLIMIT] [-rl RIGHTLIMIT] [-mq MEDIAN_QUAL]
+              [-s BINSIZE | -n NREADS | -d]
               [--aligned-only | --unaligned-only] [--ignore-qcfail]
               input
 
@@ -69,7 +70,10 @@ options:
                         base name for the output ZIP of figures (default:
                         fastqp_figures)
   -e TEXT, --text TEXT  file name for tidy text output, or - for stdout
-                        (default: -)
+                        (default: - unless --json is specified)
+  -j JSON, --json JSON  file name for versioned JSON output (recommended
+                        MultiQC naming: <sample>.fastqp.json), or - for stdout
+                        (default: None)
   -t {fastq,gz,sam,bam}, --type {fastq,gz,sam,bam}
                         file type (default: auto)
   -ll LEFTLIMIT, --leftlimit LEFTLIMIT
@@ -94,7 +98,7 @@ options:
 Output
 ------
 
-`fastqp` writes two kinds of output:
+`fastqp` writes up to three kinds of output:
 
 * **Figures**: a ZIP archive named `<--output>.zip` (default
   `fastqp_figures.zip`) containing PNG files such as
@@ -104,8 +108,9 @@ Output
   `cycle_specific_base_composition.png`, `cycle_specific_kmers.png` and
   `cycle_specific_potiential_adapter_kmers.png`. SAM/BAM input also produces
   `cycle_specific_base_mismatches.png`.
-* **Tidy statistics**: a headerless, tab-separated, four-column table written
-  to `--text` (default: standard output; use `-e FILE` for a file):
+* **Tidy statistics (`-e/--text`)**: a headerless, tab-separated, four-column
+  table written to `--text` (default: standard output unless `--json` is
+  specified; use `-e FILE` for a file):
 
   | sample | observation | cycle | value |
   |--------|-------------|-------|-------|
@@ -117,6 +122,44 @@ Output
   ```r
   stats <- read.delim("fastqp_stats.tsv", header = FALSE,
                       col.names = c("sample", "observation", "cycle", "value"))
+  ```
+
+* **Structured JSON & MultiQC contract (`-j/--json`)**: a versioned JSON
+  document (`schema_version: 1`) containing run metadata, MultiQC-ready
+  summary metrics, per-cycle quality quantiles and base counts, GC
+  distributions, k-mer observed/expected ratios, duplication stats, and QC
+  warnings:
+
+  ```json
+  {
+    "schema_version": 1,
+    "fastqp_version": "0.3.6",
+    "sample": "sample1",
+    "reads": 1000,
+    "params": { "...": "..." },
+    "summary": {
+      "total_reads": 1000,
+      "median_qual": 39.0,
+      "mean_gc": 50.12,
+      "q30_rate": 0.9125,
+      "pct_duplicates": null,
+      "kmer_warnings": 0
+    },
+    "read_lengths": { "100": 1000 },
+    "quality": { "1": { "q05": 20, "q25": 30, "q50": 37, "q75": 40, "q95": 41 } },
+    "bases": { "1": { "A": 250, "C": 250, "G": 250, "T": 250 } },
+    "gc": { "per_cycle": { "1": 50.0 }, "read_gc": { "50": 120 } },
+    "kmers": { "ACGTA": { "obs_exp": 1.02 } },
+    "duplicates": { "enabled": false, "rate": null, "count": null, "method": null },
+    "qc": { "status": "pass", "warnings": [], "checks": { "...": "..." } }
+  }
+  ```
+
+  For downstream discovery (such as a MultiQC module), write JSON reports using
+  the `<sample>.fastqp.json` naming convention, e.g.:
+
+  ```bash
+  fastqp sample1.fastq.gz -a sample1 -j sample1.fastqp.json -o sample1_figures
   ```
 
 `-d/--count-duplicates` scans the entire input file (sampling is disabled) and
