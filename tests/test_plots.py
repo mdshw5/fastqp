@@ -5,7 +5,9 @@ import zipfile
 from collections import defaultdict
 
 import matplotlib
+import matplotlib.pyplot as plt
 import pytest
+import warnings
 
 from fastqp import plots
 
@@ -127,3 +129,47 @@ def test_mismatchplot_handles_zero_depth():
     counts['C'][1]['G'] = 1
     plots.mismatchplot(POSITIONS, counts, archive, FIG_KW)
     assert 'cycle_specific_base_mismatches.png' in archive.namelist()
+
+
+def test_plots_close_figures_after_archiving():
+    plt.close('all')
+    archive = _archive()
+    plots.qualplot(POSITIONS, QUANTILES, archive, FIG_KW)
+    assert plt.get_fignums() == []
+
+
+def test_zero_quality_plots_do_not_crash():
+    archive = _archive()
+    zero_quantiles = [[0, 0, 0, 0, 0] for _ in POSITIONS]
+    plots.qualplot(POSITIONS, zero_quantiles, archive, FIG_KW)
+    qualities = defaultdict(lambda: defaultdict(int))
+    for pos in POSITIONS:
+        qualities[pos][0] = 5
+    median = plots.qualdist(qualities.values(), archive, FIG_KW)
+    assert median == 0.0
+    plots.qualmap(qualities, archive, FIG_KW)
+    names = archive.namelist()
+    assert 'quality_score_quantiles.png' in names
+    assert 'quality_score_distribution.png' in names
+    assert 'quality_score_heatmap.png' in names
+
+
+def test_gcdist_zero_variance_no_runtime_warning():
+    archive = _archive()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        plots.gcdist({50: 100}, archive, FIG_KW)
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
+    assert 'gc_distribution.png' in archive.namelist()
+
+
+def test_nucplot_does_not_mutate_counts_for_leftlimit():
+    archive = _archive()
+    positions = [5, 6, 7]
+    counts = defaultdict(lambda: defaultdict(int))
+    for pos in positions:
+        counts[pos].update({'A': 5, 'C': 5, 'G': 5, 'T': 5})
+    plots.nucplot(positions, {'A', 'C', 'G', 'T'}, counts, archive, FIG_KW)
+    assert 1 not in counts
+    assert 'cycle_specific_base_composition.png' in archive.namelist()

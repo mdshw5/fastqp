@@ -332,3 +332,64 @@ def test_fastq_qcfail_warns(tmp_path, monkeypatch, example_fastq, capsys):
           '--ignore-qcfail'], tmp_path, monkeypatch)
     captured = capsys.readouterr()
     assert 'only apply to SAM/BAM' in captured.err
+
+
+@pytest.mark.parametrize('bad_probs', [
+    '0.25',
+    '0.25,0.25,0.25,0.25,0.1,0.1',
+    'a,b,c,d,e',
+    '0.25,0.25,0.25,0.25,0',
+    '-0.1,0.25,0.25,0.25,0.1',
+    '1.5,0.25,0.25,0.25,0.1',
+])
+def test_invalid_base_probs_gives_clear_error(example_fastq, tmp_path, monkeypatch, bad_probs):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(example_fastq), '-o', 'figs', '-e', 'out.tsv', '-q',
+              '--base-probs=' + bad_probs])
+    assert 'base-probs' in str(excinfo.value.code).lower()
+
+
+def test_single_kmer_cycle_runs_cleanly(example_fastq, tmp_path, monkeypatch):
+    """Read length equal to --kmer leaves a single kmer cycle; linregress must not fail."""
+    _run([str(example_fastq), '-o', 'figs', '-e', 'out.tsv', '-q',
+          '-rl', '5', '-k', '5'], tmp_path, monkeypatch)
+    with zipfile.ZipFile(str(tmp_path / 'figs.zip')) as archive:
+        assert 'cycle_specific_kmers.png' in archive.namelist()
+
+
+def test_all_zero_quality_fastq(tmp_path, monkeypatch):
+    fq = tmp_path / 'zero_qual.fastq'
+    fq.write_text(''.join(
+        '@r%d\nACGTACGTAC\n+\n!!!!!!!!!!\n' % i for i in range(10)
+    ))
+    _run([str(fq), '-o', 'figs', '-e', 'out.tsv', '-q'], tmp_path, monkeypatch)
+    rows = _tsv_rows(tmp_path / 'out.tsv')
+    q50_rows = [int(v) for _, col, _, v in rows if col == 'q50']
+    assert q50_rows and all(v == 0 for v in q50_rows)
+
+
+def test_run_does_not_mutate_arguments_dict(example_fastq, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    arguments = {
+        'input': str(example_fastq),
+        'text': str(tmp_path / 'out.tsv'),
+        'quiet': True,
+        'name': None,
+        'base_probs': '0.25,0.25,0.25,0.25,0.1',
+        'kmer': 5,
+        'output': str(tmp_path / 'figs'),
+        'type': None,
+        'leftlimit': 1,
+        'rightlimit': -1,
+        'median_qual': 30,
+        'aligned_only': False,
+        'unaligned_only': False,
+        'count_duplicates': False,
+        'binsize': None,
+        'nreads': 2000000,
+        'ignore_qcfail': False,
+    }
+    original = dict(arguments)
+    run(arguments)
+    assert arguments == original

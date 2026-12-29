@@ -1,8 +1,9 @@
-from __future__ import division
-
 import os
-import numpy as np
+from io import BytesIO
+from collections import Counter, defaultdict
+import itertools
 import math
+import numpy as np
 import matplotlib as mpl
 if not os.environ.get('MPLBACKEND'):
     mpl.use('Agg')
@@ -10,14 +11,7 @@ import matplotlib.pyplot as plt
 import scipy.stats
 from matplotlib.colors import LinearSegmentedColormap
 from cycler import cycler
-from six.moves import map
-from six import BytesIO
-try:
-    from collections import Counter
-except:
-    from fastqp.backports import Counter
-import itertools
-from collections import defaultdict
+from fastqp import weighted_median
 
 # matplotlib >= 2.0 spelling; setup.py requires matplotlib >= 3.5
 legend_bg_color_kw = 'facecolor'
@@ -325,7 +319,7 @@ def qualplot(positions, quantiles, filename, fig_kw):
     ax.plot(positions, Q1, color=(1., .2, 0.))
     ax.plot(positions, Q2, color='black')
     x1, x2, y1, y2 = ax.axis()
-    ax.axis((x1, x2, 0, max(Q4)))
+    ax.axis((x1, x2, 0, max(max(Q4), 1)))
     box = ax.get_position()
     ax.set_position([box.x0, box.y0, box.width, box.height])
     ax.yaxis.grid(True, which='major', **{'color': 'gray', 'linestyle': ':'})
@@ -343,40 +337,42 @@ def qualdist(qualities, filename, fig_kw):
     fig = plt.figure(**fig_kw)
     ax = fig.add_subplot(111)
     fig.subplots_adjust(top=0.85)
-    values = map(Counter, qualities)
     counts = Counter()
-    for value in values:
-        counts += value
+    for value in qualities:
+        counts.update(value)
+    if not counts:
+        plt.close(fig)
+        return 0.0
     x, y = zip(*sorted(counts.items(), key=lambda x: x[0]))
     ax.bar([_ - 1 for _ in x], y, color=(0.1, 0.6, 0.8))
     ax.yaxis.grid(True, which='major', **{'color': 'gray', 'linestyle': ':'})
     ax.set_axisbelow(True)
     x1, x2, y1, y2 = ax.axis()
-    ax.axis((x1, max(x), 0, y2))
+    ax.axis((x1, max(max(x), 1), 0, y2))
     ax.set_title('Quality score cumulative distribution')
     ax.set_xlabel('Phred score')
     ax.set_ylabel('Cumulative sum')
     add_figure_to_archive(fig, filename, 'quality_score_distribution.png')
-    return np.median(
-        tuple(itertools.chain(*([n] * m for n, m in counts.items()))))
+    return weighted_median(counts)
 
 
 def qualmap(qualities, filename, fig_kw):
     fig = plt.figure(**fig_kw)
     ax = fig.add_subplot(111)
-    values = map(Counter, tuple(qualities.values()))
     counts = Counter()
-    for value in values:
-        counts = counts + value
-    max_qual = max(tuple(counts.keys()))
-    max_pos = max(tuple(qualities.keys()))
-    heat_map = np.zeros((max_qual, max_pos))
-    for p in range(max_pos):
-        for q in range(max_qual):
-            try:
-                heat_map[q][p] = qualities[p + 1][q + 1]
-            except KeyError:
-                pass
+    for value in qualities.values():
+        counts.update(value)
+    if not counts or not qualities:
+        plt.close(fig)
+        return
+    max_qual = max(counts.keys())
+    max_pos = max(qualities.keys())
+    heat_map = np.zeros((max_qual + 1, max_pos))
+    for pos, qcounts in qualities.items():
+        if 1 <= pos <= max_pos:
+            for q, cnt in qcounts.items():
+                if 0 <= q <= max_qual:
+                    heat_map[q, pos - 1] = cnt
     imax = ax.imshow(
         np.array(heat_map),
         cmap=viridis_cm,
@@ -401,7 +397,6 @@ def nucplot(positions, nucs, counts, filename, fig_kw):
         'A', 'T', 'C', 'G', 'N', 'M', 'R', 'W', 'S', 'Y', 'K', 'V', 'H', 'D',
         'B'
     ]
-    max_depth = sum(tuple(counts[1].values()))
     cmap = _get_cmap('Set1')
     colors = [cmap(i) for i in np.linspace(0, 1, len(nuc_order))]
     fig, axes = plt.subplots(
@@ -495,17 +490,20 @@ def gcdist(counts, filename, fig_kw):
     #axes.fill_between(x_vals, y_vals, color=(0.1,0.6,0.8))
     x1, x2, y1, y2 = axes.axis()
     axes.axis((x1, x2, 0, y2))
-    axes2 = axes.twinx()
-    axes2.plot(x, scipy.stats.norm.pdf(x, m, sigma), color='red')
-    axes2.get_yaxis().set_visible(False)
+    if sigma > 0:
+        axes2 = axes.twinx()
+        axes2.plot(x, scipy.stats.norm.pdf(x, m, sigma), color='red')
+        axes2.get_yaxis().set_visible(False)
     handles, labels = axes.get_legend_handles_labels()
     display = (0, 1, 2)
     a = plt.Line2D((0, 1), (0, 0), color=(0.1, 0.6, 0.8))
     b = plt.Line2D((0, 1), (0, 0), color='red')
-    axes.legend([handle for i, handle in enumerate(handles)
-                 if i in display] + [a, b],
-                [label for i, label in enumerate(labels)
-                 if i in display] + ['Actual', 'Theoretical'])
+    legend_handles = [handle for i, handle in enumerate(handles) if i in display] + [a]
+    legend_labels = [label for i, label in enumerate(labels) if i in display] + ['Actual']
+    if sigma > 0:
+        legend_handles.append(b)
+        legend_labels.append('Theoretical')
+    axes.legend(legend_handles, legend_labels)
     axes.yaxis.grid(
         True, which='major', **{
             'color': 'gray',
@@ -712,7 +710,8 @@ def mismatchplot(positions, counts, filename, fig_kw):
 
 def add_figure_to_archive(fig, zipfile, filename):
     bytes_buf = BytesIO()
-    plt.savefig(bytes_buf, format='png')
+    fig.savefig(bytes_buf, format='png')
     bytes_buf.seek(0)
     zipfile.writestr(filename, bytes_buf.read())
     bytes_buf.close()
+    plt.close(fig)
