@@ -12,7 +12,8 @@ import zipfile
 import pytest
 
 from fastqp import __version__
-from fastqp.cli import JSON_SCHEMA_VERSION, _mismatch_events, analyze, main, run
+from fastqp.cli import (JSON_SCHEMA_VERSION, QC_FAIL_EXIT_CODE,
+                        _mismatch_events, analyze, main, run)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -503,3 +504,98 @@ def test_analyze_programmatic_api(example_fastq):
     assert result.reads == 200
     assert result.positions == list(range(1, 51))
     assert 0.0 <= result.q30_rate <= 1.0
+
+
+def test_qc_config_and_cli_override_precedence(example_fastq, tmp_path, monkeypatch):
+    config_path = tmp_path / 'qc.json'
+    config_path.write_text(json.dumps({
+        'median_qual': 99,
+        'min_reads': 500,
+        'min_q30_rate': 0.99,
+        'kmer_slope': 1000.0,
+        'kmer_pvalue': 0.01,
+    }))
+    json_path = tmp_path / 'qc_out.fastqp.json'
+    # CLI overrides median_qual down to 0, while min_reads=500 from config still fails
+    _run([str(example_fastq), '-o', 'figs', '-j', str(json_path),
+          '--qc-config', str(config_path), '-mq', '0', '-q'],
+         tmp_path, monkeypatch)
+    payload = json.loads(json_path.read_text())
+    assert payload['qc']['status'] == 'fail'
+    assert payload['qc']['checks']['median_qual']['status'] == 'pass'
+    assert payload['qc']['checks']['median_qual']['threshold'] == 0.0
+    assert payload['qc']['checks']['min_reads']['status'] == 'fail'
+    assert payload['qc']['checks']['min_reads']['value'] == 200
+    assert payload['qc']['checks']['min_reads']['threshold'] == 500
+    assert payload['qc']['checks']['min_q30_rate']['status'] == 'fail'
+    assert payload['qc']['checks']['kmers']['slope_threshold'] == 1000.0
+    assert payload['qc']['checks']['kmers']['pvalue_threshold'] == 0.01
+    assert any('ReadsWarning' in w for w in payload['qc']['warnings'])
+    assert any('Q30Warning' in w for w in payload['qc']['warnings'])
+
+
+def test_fail_on_qc_exits_with_code_3_and_writes_outputs(example_fastq, tmp_path):
+    json_path = tmp_path / 'fail.fastqp.json'
+    result = _subprocess_run([
+        example_fastq.name, '-o', 'figs', '-j', json_path.name,
+        '--min-reads', '500', '--fail-on-qc',
+    ], tmp_path)
+    assert result.returncode == QC_FAIL_EXIT_CODE
+    assert 'ReadsWarning' in result.stderr
+    assert (tmp_path / 'figs.zip').exists()
+    payload = json.loads(json_path.read_text())
+    assert payload['qc']['status'] == 'fail'
+
+
+def test_fail_on_qc_passes_exits_0(example_fastq, tmp_path, monkeypatch):
+    json_path = tmp_path / 'pass.fastqp.json'
+    _run([str(example_fastq), '-o', 'figs', '-j', str(json_path),
+          '-mq', '0', '--kmer-slope', '1000', '--min-reads', '100',
+          '--min-q30-rate', '0', '--fail-on-qc', '-q'],
+         tmp_path, monkeypatch)
+    payload = json.loads(json_path.read_text())
+    assert payload['qc']['status'] == 'pass'
+
+
+def test_max_dup_rate_with_and_without_duplicates_flag(tmp_path, monkeypatch, capsys):
+    pytest.importorskip('pybloom_live')
+    fastq = _write_duplicate_fastq(tmp_path / 'dup.fastq')
+
+    # Without -d: check is recorded as skipped with a note on stderr
+    json_skipped = tmp_path / 'skipped.fastqp.json'
+    _run([str(fastq), '-o', 'figs1', '-j', str(json_skipped),
+          '--max-dup-rate', '0.2'], tmp_path, monkeypatch)
+    assert 'skipped' in capsys.readouterr().err.lower()
+    skipped_payload = json.loads(json_skipped.read_text())
+    assert skipped_payload['qc']['checks']['max_dup_rate']['status'] == 'skipped'
+
+    # With -d: duplicate rate ~0.5 exceeds 0.2 -> fail with exit code 3
+    json_fail = tmp_path / 'fail.fastqp.json'
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(fastq), '-o', 'figs2', '-j', str(json_fail),
+              '-d', '--max-dup-rate', '0.2', '--fail-on-qc', '-q'])
+    assert excinfo.value.code == QC_FAIL_EXIT_CODE
+    fail_payload = json.loads(json_fail.read_text())
+    assert fail_payload['qc']['checks']['max_dup_rate']['status'] == 'fail'
+    assert any('DuplicateWarning' in w for w in fail_payload['qc']['warnings'])
+
+
+@pytest.mark.parametrize('content,expected', [
+    ('not-json', 'invalid json'),
+    ('[1, 2, 3]', 'json object'),
+    ('{"unknown_key": 1}', 'unknown key'),
+    ('{"median_qual": -5}', 'median_qual'),
+    ('{"kmer_pvalue": 0}', 'kmer_pvalue'),
+    ('{"max_dup_rate": 1.5}', 'max_dup_rate'),
+    ('{"min_reads": true}', 'min_reads'),
+    ('{"min_q30_rate": -0.1}', 'min_q30_rate'),
+])
+def test_invalid_qc_config_rejected(example_fastq, tmp_path, monkeypatch, content, expected):
+    cfg = tmp_path / 'bad.json'
+    cfg.write_text(content)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(example_fastq), '-o', 'figs', '-e', 'out.tsv',
+              '--qc-config', str(cfg), '-q'])
+    assert expected in str(excinfo.value.code).lower()
