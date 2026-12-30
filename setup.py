@@ -20,10 +20,9 @@ setup(
     long_description=LONG_DESCRIPTION,
     long_description_content_type='text/markdown',
     license='MIT',
-    packages=['fastqp', 'fastqp.backports'],
+    packages=['fastqp'],
     python_requires='>=3.10',
     install_requires=[
-        'six',
         'matplotlib>=3.5.3',
         'numpy>=1.23.5',
         'simplesam>=0.1.4.2',

@@ -7,9 +7,9 @@ import shutil
 import pytest
 
 import fastqp
-from fastqp import (Fastq, FastqReader, Gzip, cpg_map, decode_tag, encode_tag,
-                    gc, mean, parse_sam_tags, percentile, reverse_complement,
-                    window)
+from fastqp import (Fastq, FastqReader, Gzip, Sam, cpg_map, decode_tag,
+                    encode_tag, gc, mean, parse_sam_tags, percentile,
+                    reverse_complement, weighted_median, window)
 
 
 def test_fastq_roundtrip_and_gc():
@@ -42,13 +42,29 @@ def test_window_and_statistics():
     counts = {1: 2, 2: 3, 3: 5}
     assert percentile(counts, 0.5) in (2, 3)
     assert percentile(counts, 0.95) == 3
+    # Zero values must not be treated as falsy and replaced with N[-1]
+    assert percentile({0: 10, 30: 2}, 0.25) == 0
+    assert percentile({0: 10, 30: 2}, 0.5) == 0
+    assert percentile({}, 0.5) is None
+    assert percentile({0: 0}, 0.5) is None
+
+
+def test_weighted_median():
+    assert weighted_median({}) == 0.0
+    assert weighted_median({0: 5}) == 0.0
+    assert weighted_median({10: 2, 20: 1}) == 10.0
+    assert weighted_median({10: 3, 20: 2, 30: 5}) == 25.0
+    assert weighted_median({10: 1, 20: 1}) == 15.0
+    # Huge counts stay O(distinct keys) in memory and time
+    assert weighted_median({20: 100_000_000, 40: 200_000_000}) == 40.0
+    assert weighted_median({20: 150_000_000, 40: 150_000_000}) == 30.0
 
 
 def test_cpg_map():
     assert cpg_map('CGCGTAGCCG') == 'CGCGNNNNCG'
 
 
-def test_sam_tag_helpers():
+def test_sam_tag_helpers_and_cigar():
     assert encode_tag('YM', 'Z', '#""9O"1@!J') == 'YM:Z:#""9O"1@!J'
     assert decode_tag('YM:Z:#""9O"1@!J') == ('YM', 'Z', '#""9O"1@!J')
     assert decode_tag('XS:i:5') == ('XS', 'i', 5)
@@ -56,6 +72,12 @@ def test_sam_tag_helpers():
         'XS': ('i', 5),
         'MD': ('Z', '10'),
     }
+    with pytest.raises(NotImplementedError):
+        decode_tag('XH:H:01AB')
+    with pytest.raises(NotImplementedError):
+        decode_tag('XB:B:i,1,2')
+    unmapped = Sam(('r1', '4', '*', '0', '0', '*', '*', '0', '0', 'ACGT', 'IIII'))
+    assert list(unmapped.cigar_split()) == [(0, None)]
 
 
 def test_fastqreader_iteration_and_subsample(example_fastq):
@@ -71,12 +93,13 @@ def test_fastqreader_iteration_and_subsample(example_fastq):
 
 
 @pytest.mark.skipif(shutil.which('gzip') is None, reason='gzip executable required')
-def test_gzip_read_returns_data(tmp_path):
+def test_gzip_read_and_write_roundtrip(tmp_path):
     path = tmp_path / 'example.txt.gz'
-    with gzip.open(str(path), 'wt') as fh:
-        fh.write('hello gzip world')
+    with Gzip(str(path), 'w') as gz:
+        gz.write('hello gzip world')
     with Gzip(str(path), 'r') as gz:
         assert gz.read(5) == 'hello'
+        assert gz.read() == ' gzip world'
 
 
 def test_version_string():

@@ -24,7 +24,7 @@ Requirements
 ------------
 
 - Python 3.10 or newer
-- numpy 1.23.5+, scipy 1.9.3+, matplotlib 3.5.3+, cycler, six,
+- numpy 1.23.5+, scipy 1.9.3+, matplotlib 3.5.3+, cycler,
   simplesam 0.1.4.2+
 - BAM file support requires [samtools](https://github.com/samtools/samtools)
 

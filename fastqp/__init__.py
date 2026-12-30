@@ -3,30 +3,22 @@
 Classes and functions for quality assessment of FASTQ and SAM format NGS reads
 """
 
-from __future__ import division
-
 __version__ = "0.3.6"
 
 import sys
 import os
 import re
-from six.moves import range, zip
-from six import string_types, PY2, PY3
-import string
 from itertools import groupby, islice
-from collections import defaultdict
-try:
-    from collections import Counter
-except ImportError:
-    from fastqp.backports import Counter
+from collections import Counter, defaultdict
 from subprocess import Popen, PIPE
 from io import TextIOWrapper
 
 
-class Gzip(object):
+class Gzip:
     """ Call system gzip and maintain interface compatibility with python
     gzip module """
     def __init__(self, filename, mode):
+        self.fh = None
         self.stream, self.p = self.open(filename, mode)
         self.mode = mode
         self.filename = filename
@@ -35,33 +27,33 @@ class Gzip(object):
         return self
 
     def __next__(self):
-        return self.next()
+        return next(self.stream)
 
     def next(self):
-        return next(self.stream)
+        return self.__next__()
 
     def open(self, filename, mode):
         if 'r' in mode:
-            self.fh = open(filename, 'rb', 0)
             p = Popen(['gzip', '-dc', filename], stdout=PIPE, stderr=PIPE)
             if 'b' in mode:
                 fh = p.stdout
             else:
-                try:
-                    fh = TextIOWrapper(p.stdout)
-                except AttributeError:  # python2.7?
-                    fh = p.stdout
+                fh = TextIOWrapper(p.stdout)
         elif 'w' in mode:
             self.fh = open(filename, 'wb', 0)
             p = Popen(['gzip', '-c'], stdin=PIPE, stdout=self.fh)
             fh = p.stdin
+        else:
+            raise ValueError("Unsupported mode: %r" % (mode,))
         return (fh, p)
 
-    def write(self, string):
-        self.stream.write(string.encode('utf-8'))
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        return self.stream.write(data)
 
-    def read(self, string):
-        return self.stream.read(string)
+    def read(self, size=-1):
+        return self.stream.read(size)
 
     def close(self):
         self.__exit__()
@@ -70,12 +62,24 @@ class Gzip(object):
         return self
 
     def __exit__(self, *args):
-        self.p.communicate()
-        if self.fh:
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except Exception:
+                pass
+        if self.p is not None:
+            if self.p.stderr is not None:
+                try:
+                    self.p.stderr.close()
+                except Exception:
+                    pass
+            self.p.wait()
+        if self.fh is not None:
             self.fh.close()
+            self.fh = None
 
 
-class Fastq(object):
+class Fastq:
     """
     A class to hold features from fastq reads.
     """
@@ -86,9 +90,9 @@ class Fastq(object):
         self.qual = qual
         self.conv = conv
         self.i = int()
-        assert isinstance(name, string_types)
-        assert isinstance(seq, string_types)
-        assert isinstance(qual, string_types)
+        assert isinstance(name, str)
+        assert isinstance(seq, str)
+        assert isinstance(qual, str)
 
     def __iter__(self):
         return self
@@ -209,7 +213,7 @@ class Sam(object):
         """
         if self.cigar == "*":
             yield (0, None)
-            raise StopIteration
+            return
         cig_iter = groupby(self.cigar, lambda c: c.isdigit())
         for g, n in cig_iter:
             yield int("".join(n)), "".join(next(cig_iter)[1])
@@ -472,9 +476,9 @@ def decode_tag(tag):
     elif values[1] == 'f':
         values[2] = float(values[2])
     elif values[1] == 'H':
-        raise(NotImplementedError, "Hex array SAM tags are currently not parsed.")
+        raise NotImplementedError("Hex array SAM tags are currently not parsed.")
     elif values[1] == 'B':
-        raise(NotImplementedError, "Byte array SAM tags are currently not parsed.")
+        raise NotImplementedError("Byte array SAM tags are currently not parsed.")
     return tuple(values)
 
 
@@ -519,12 +523,48 @@ def padbases(bases):
     return inner
 
 
+def weighted_median(counts):
+    """Compute the exact median from a ``{value: count}`` frequency mapping.
+
+    Avoids materializing an expanded sequence of all observations, keeping
+    memory usage O(number of distinct values) rather than O(total bases).
+
+    >>> weighted_median({10: 2, 20: 1})
+    10.0
+    >>> weighted_median({10: 3, 20: 2, 30: 5})
+    25.0
+    """
+    items = sorted((v, c) for v, c in counts.items() if c > 0)
+    total = sum(c for _, c in items)
+    if total == 0:
+        return 0.0
+    if total % 2 == 1:
+        target = total // 2 + 1
+        cumulative = 0
+        for value, count in items:
+            cumulative += count
+            if cumulative >= target:
+                return float(value)
+    else:
+        left_target = total // 2
+        right_target = left_target + 1
+        left_val = None
+        cumulative = 0
+        for value, count in items:
+            cumulative += count
+            if left_val is None and cumulative >= left_target:
+                left_val = value
+            if cumulative >= right_target:
+                return (left_val + value) / 2.0
+    return float(items[-1][0])
+
+
 def percentile(D, percent):
     """
     modified from: http://stackoverflow.com/a/2753343/717419
     Find the percentile of a list of values.
 
-    N - is a dictionary with key=numeric value and value=frequency.
+    D - is a dictionary with key=numeric value and value=frequency.
     percent - a float value from 0.0 to 1.0.
 
     outlier removal: http://www.purplemath.com/modules/boxwhisk3.htm
@@ -532,39 +572,46 @@ def percentile(D, percent):
     return the percentile of the values
     """
     N = sorted(D.keys())  # dict keys
-    P = [D[n] for n in N]  # dict values
     if not N:
         return None
-    k = (sum(P)) * percent
-    l = (sum(P)) * 0.25  # lower quartile
-    u = (sum(P)) * 0.75  # upper quartile
-    e = int()
-    for n,p in zip(N, P):  # find percentile
+    P = [D[n] for n in N]  # dict values
+    total = sum(P)
+    if total == 0:
+        return None
+    k = total * percent
+    l = total * 0.25  # lower quartile
+    u = total * 0.75  # upper quartile
+
+    z = N[-1]
+    e = 0
+    for n, p in zip(N, P):  # find percentile
         e += p
         if e >= k:
             z = n  # value at percentile
             break
-    e = int()
-    for n,p in zip(N, P):  # find upper quartile
+
+    uz = N[-1]
+    e = 0
+    for n, p in zip(N, P):  # find upper quartile
         e += p
         if e >= u:
             uz = n  # value at quartile
             break
-    e = int()
-    for n,p in zip(N, P):  # find lower quartile
+
+    lz = N[-1]
+    e = 0
+    for n, p in zip(N, P):  # find lower quartile
         e += p
         if e >= l:
             lz = n  # value at quartile
             break
+
     iqd = 1.5 * (uz - lz)  # 1.5 times the inter-quartile distance
-    if (z) & (z < lz - iqd):
+    if z < lz - iqd:
         return int(lz - iqd)
-    elif (z) & (z > uz + iqd):
+    elif z > uz + iqd:
         return int(uz + iqd)
-    elif z:
-        return int(z)
-    else:
-        return N[-1]
+    return int(z)
 
 
 def window(seq, n=2):
