@@ -1,6 +1,7 @@
 """End-to-end tests for the fastqp command line interface."""
 
 import gzip
+import json
 import os
 import random
 import shutil
@@ -10,7 +11,8 @@ import zipfile
 
 import pytest
 
-from fastqp.cli import _mismatch_events, main, run
+from fastqp import __version__
+from fastqp.cli import JSON_SCHEMA_VERSION, _mismatch_events, analyze, main, run
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -393,3 +395,111 @@ def test_run_does_not_mutate_arguments_dict(example_fastq, tmp_path, monkeypatch
     original = dict(arguments)
     run(arguments)
     assert arguments == original
+
+
+def test_json_output_schema_and_values(example_fastq, tmp_path, monkeypatch, capsys):
+    json_path = tmp_path / 'sample1.fastqp.json'
+    _run([str(example_fastq), '-a', 'sample1', '-o', 'figs',
+          '--json', str(json_path), '-q'], tmp_path, monkeypatch)
+    # Using --json without -e must not dump TSV to stdout
+    assert capsys.readouterr().out == ''
+
+    payload = json.loads(json_path.read_text())
+    assert payload['schema_version'] == JSON_SCHEMA_VERSION
+    assert payload['fastqp_version'] == __version__
+    assert payload['sample'] == 'sample1'
+    assert payload['reads'] == 200
+    assert payload['params']['type'] == 'fastq'
+    assert payload['params']['kmer'] == 5
+
+    summary = payload['summary']
+    assert summary['total_reads'] == 200
+    assert isinstance(summary['median_qual'], float)
+    assert 0.0 <= summary['mean_gc'] <= 100.0
+    assert 0.0 <= summary['q30_rate'] <= 1.0
+    assert summary['pct_duplicates'] is None
+    assert isinstance(summary['kmer_warnings'], int)
+
+    assert payload['read_lengths'] == {'50': 200}
+    assert set(payload['quality']['1'].keys()) == {'q05', 'q25', 'q50', 'q75', 'q95'}
+    assert sum(payload['bases']['1'].values()) == 200
+    assert '1' in payload['gc']['per_cycle']
+    assert len(payload['gc']['read_gc']) == 101
+    assert payload['kmers']
+    assert payload['duplicates'] == {
+        'enabled': False, 'rate': None, 'count': None, 'method': None,
+    }
+    assert payload['qc']['status'] in ('pass', 'fail')
+    assert 'median_qual' in payload['qc']['checks']
+    assert 'kmers' in payload['qc']['checks']
+
+
+def test_json_output_to_stdout(example_fastq, tmp_path, monkeypatch, capsys):
+    _run([str(example_fastq), '-o', 'figs', '--json', '-', '-q'],
+         tmp_path, monkeypatch)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['schema_version'] == JSON_SCHEMA_VERSION
+    assert payload['reads'] == 200
+
+
+def test_json_and_text_outputs_together(example_fastq, tmp_path, monkeypatch):
+    tsv_path = tmp_path / 'out.tsv'
+    json_path = tmp_path / 'out.fastqp.json'
+    _run([str(example_fastq), '-o', 'figs', '-e', str(tsv_path),
+          '-j', str(json_path), '-q'], tmp_path, monkeypatch)
+    assert _tsv_rows(tsv_path)
+    payload = json.loads(json_path.read_text())
+    assert payload['reads'] == 200
+
+
+def test_json_and_text_both_stdout_rejected(example_fastq, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        main([str(example_fastq), '-e', '-', '-j', '-', '-q'])
+    assert 'stdout' in str(excinfo.value.code).lower()
+
+
+def test_json_output_with_duplicates(tmp_path, monkeypatch):
+    pytest.importorskip('pybloom_live')
+    fastq = _write_duplicate_fastq(tmp_path / 'dup.fastq')
+    json_path = tmp_path / 'dup.fastqp.json'
+    _run([str(fastq), '-o', 'figs', '-j', str(json_path), '-d', '-q'],
+         tmp_path, monkeypatch)
+    payload = json.loads(json_path.read_text())
+    assert payload['duplicates']['enabled'] is True
+    assert payload['duplicates']['method'] == 'bloom'
+    assert payload['duplicates']['rate'] == pytest.approx(0.5, abs=0.02)
+    assert payload['summary']['pct_duplicates'] == pytest.approx(50.0, abs=2.0)
+
+
+def test_bad_input_does_not_truncate_json_output(tmp_path, monkeypatch):
+    json_path = tmp_path / 'existing.fastqp.json'
+    json_path.write_text('{"keep": true}')
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        main([str(tmp_path / 'missing.fastq'), '-j', str(json_path), '-o', 'figs'])
+    assert json_path.read_text() == '{"keep": true}'
+
+
+def test_analyze_programmatic_api(example_fastq):
+    result = analyze({
+        'input': str(example_fastq),
+        'quiet': True,
+        'name': 'prog_sample',
+        'base_probs': '0.25,0.25,0.25,0.25,0.1',
+        'kmer': 5,
+        'output': 'unused',
+        'type': None,
+        'leftlimit': 1,
+        'rightlimit': -1,
+        'median_qual': 30,
+        'aligned_only': False,
+        'unaligned_only': False,
+        'count_duplicates': False,
+        'binsize': None,
+        'nreads': 2000000,
+    })
+    assert result.sample == 'prog_sample'
+    assert result.reads == 200
+    assert result.positions == list(range(1, 51))
+    assert 0.0 <= result.q30_rate <= 1.0

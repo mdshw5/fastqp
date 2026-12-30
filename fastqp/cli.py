@@ -1,28 +1,80 @@
 #!/usr/bin/python
 # pylint: disable=bad-builtin
 
-import os
-import sys
 import argparse
-import itertools
-import math
-import time
-from fastqp import (FastqReader, padbases, percentile, mean, bam_read_count,
-                    gc, window, reverse_complement)
-from fastqp.plots import qualplot, qualdist, qualmap, nucplot, depthplot, gcplot, gcdist, kmerplot, mismatchplot, adaptermerplot
-from fastqp.adapters import all_adapter_sequences
-from collections import defaultdict
-from simplesam import Reader, Sam
-from subprocess import Popen, PIPE
-from scipy import stats
-from operator import mul
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from functools import reduce
+import itertools
+import json
+import math
+from operator import mul
+import os
+from subprocess import Popen, PIPE
+import sys
+import time
+from zipfile import ZipFile
+
+from scipy import stats
+from simplesam import Reader, Sam
+
+from fastqp import (FastqReader, __version__, bam_read_count, gc, mean,
+                    padbases, percentile, reverse_complement, weighted_median,
+                    window)
+from fastqp.adapters import all_adapter_sequences
+from fastqp.plots import (adaptermerplot, depthplot, gcdist, gcplot, kmerplot,
+                          mismatchplot, nucplot, qualdist, qualmap, qualplot)
+
+JSON_SCHEMA_VERSION = 1
 
 
 class Bunch:
 
     def __init__(self, adict):
         self.__dict__.update(adict)
+
+
+@dataclass
+class AnalysisResult:
+    """Container for metrics computed from a single FASTQ/SAM/BAM input."""
+    sample: str
+    reads: int
+    params: dict
+    positions: list
+    read_len: dict
+    quantiles: list
+    bases: list
+    cycle_nuc: dict
+    cycle_qual: dict
+    pos_gc: list
+    cycle_gc: dict
+    cycle_kmers: dict
+    observed_expected: dict
+    bad_kmers: list
+    adapter_kmers: set
+    cycle_mismatch: dict
+    is_aligned: bool
+    duplicates: int
+    count_duplicates: bool
+    median_qual: float
+    mean_gc: float
+    q30_rate: float
+    median_qual_threshold: float
+    elapsed: float
+    qc_checks: dict = field(default_factory=dict)
+    qc_warnings: list = field(default_factory=list)
+
+    @property
+    def duplicate_rate(self):
+        if not self.count_duplicates or self.reads == 0:
+            return None
+        return self.duplicates / self.reads
+
+    @property
+    def qc_status(self):
+        if any(check.get('status') == 'fail' for check in self.qc_checks.values()):
+            return 'fail'
+        return 'pass'
 
 
 def _parse_base_probs(raw):
@@ -61,59 +113,65 @@ def _mismatch_events(stored_seq, ref, reverse, start, stop, leftlimit):
             yield leftlimit + i, ref_base, base
 
 
-def run(arguments):
-    """ read FASTQ or SAM and tabulate basic metrics
-    arguments is a dictionary so that we can call this as a function """
-    arguments = dict(arguments)
-    priors = _parse_base_probs(arguments['base_probs'])
-    owns_input = False
-    if arguments['input'] == '-':
-        arguments['input'] = sys.stdin
-    else:
-        try:
-            arguments['input'] = open(arguments['input'], 'r')
-            owns_input = True
-        except OSError as exc:
-            sys.exit("%s\n" % exc)
-    args = Bunch(arguments)  # convert back to an argparse namespace
-    # keep programmatic run({...}) callers working when new options are added
-    if not hasattr(args, 'ignore_qcfail'):
-        args.ignore_qcfail = False
-    time_start = time.time()
-    try:
-        _run_analysis(args, priors, time_start)
-    finally:
-        if owns_input and not args.input.closed:
-            args.input.close()
+def _normalize_args(arguments):
+    """Copy a CLI argument dictionary and apply backwards-compatible defaults."""
+    data = dict(arguments)
+    data.setdefault('ignore_qcfail', False)
+    data.setdefault('json', None)
+    data.setdefault('text', None)
+    return Bunch(data)
 
 
-def _run_analysis(args, priors, time_start):
-    if args.input.name != '<stdin>':
-        bsize = os.path.getsize(args.input.name)
+def analyze(arguments):
+    """Analyze a single FASTQ/SAM/BAM input and return an ``AnalysisResult``."""
+    args = _normalize_args(arguments)
+    priors = _parse_base_probs(args.base_probs)
 
-    est_counter = int()
-    sample_lengths = list()
-    sample_binsizes = list()
-    act_nlines = int()
-    name, ext = os.path.splitext(args.input.name)
     if (args.leftlimit > 0) and (args.rightlimit > 0):
         if args.rightlimit < args.leftlimit:
             sys.exit("Left limit must be less than right limit.\n")
+
+    owns_input = False
+    if args.input == '-':
+        input_fh = sys.stdin
+    elif isinstance(args.input, (str, os.PathLike)):
+        try:
+            input_fh = open(args.input, 'r')
+            owns_input = True
+        except OSError as exc:
+            sys.exit("%s\n" % exc)
+    else:
+        input_fh = args.input
+
+    time_start = time.time()
+    try:
+        return _analyze_stream(input_fh, args, priors, time_start)
+    finally:
+        if owns_input and not input_fh.closed:
+            input_fh.close()
+
+
+def _analyze_stream(input_fh, args, priors, time_start):
+    if input_fh.name != '<stdin>':
+        bsize = os.path.getsize(input_fh.name)
+
+    est_counter = 0
+    sample_lengths = []
+    sample_binsizes = []
+    act_nlines = 0
+    name, ext = os.path.splitext(input_fh.name)
     if args.type:
         ext = '.' + args.type
     else:
         ext = ext.lower()
-    if ext not in ['.fq', '.fastq', '.sam', '.bam', '.gz'] and args.input.name != '<stdin>':
+    if ext not in ['.fq', '.fastq', '.sam', '.bam', '.gz'] and input_fh.name != '<stdin>':
         sys.exit("Input file must end in either .sam, .bam, .fastq, or .fastq.gz\n")
 
-    if args.name:
-        sample_name = args.name
-    else:
-        sample_name = args.input.name
+    sample_name = args.name if args.name else input_fh.name
 
-    # estimate the number of lines in args.input if we can
+    # estimate the number of lines in input_fh if we can
     if ext in ['.fastq', '.fq']:
-        with FastqReader(open(args.input.name)) as fh:
+        with FastqReader(open(input_fh.name)) as fh:
             for read in fh:
                 sample_lengths.append(len(read))
                 sample_binsizes.append(len(str(read)))
@@ -126,12 +184,12 @@ def _run_analysis(args, priors, time_start):
             mean_len = mean(sample_lengths)
             est_nlines = int(bsize / mean_bentry)
             if not args.quiet:
-                sys.stderr.write("At {bytes:.0f} bytes per read of {len:.0f} length "
-                                 "we estimate {est:,} reads in input file.\n".format(bytes=mean_bentry,
-                                                                                     len=mean_len,
-                                                                                     est=est_nlines))
+                sys.stderr.write(
+                    "At {bytes:.0f} bytes per read of {len:.0f} length "
+                    "we estimate {est:,} reads in input file.\n".format(
+                        bytes=mean_bentry, len=mean_len, est=est_nlines))
     elif ext == '.sam':
-        with Reader(open(args.input.name)) as fh:
+        with Reader(open(input_fh.name)) as fh:
             for read in fh:
                 sample_lengths.append(len(read))
                 sample_binsizes.append(len(str(read)))
@@ -144,30 +202,30 @@ def _run_analysis(args, priors, time_start):
             mean_len = mean(sample_lengths)
             est_nlines = int(bsize / mean_bentry)
             if not args.quiet:
-                sys.stderr.write("At {bytes:.0f} bytes per read of {len:.0f} length "
-                                 "we estimate {est:,} reads in input file.\n".format(bytes=mean_bentry,
-                                                                                     len=mean_len,
-                                                                                     est=est_nlines))
+                sys.stderr.write(
+                    "At {bytes:.0f} bytes per read of {len:.0f} length "
+                    "we estimate {est:,} reads in input file.\n".format(
+                        bytes=mean_bentry, len=mean_len, est=est_nlines))
     elif ext == '.bam':
         try:
-            est_nlines = sum(bam_read_count(args.input.name))
+            est_nlines = sum(bam_read_count(input_fh.name))
         except OSError:
             sys.exit("BAM support requires 'samtools' to be installed and "
                      "available on PATH.\n")
         if not args.quiet:
-            sys.stderr.write(
-                "{est:,} reads in input file.\n".format(est=est_nlines))
+            sys.stderr.write("{est:,} reads in input file.\n".format(est=est_nlines))
     elif ext == '.gz':
         if args.binsize:
             n = args.binsize
             est_nlines = None
             if not args.quiet:
                 sys.stderr.write(
-                    "Reading from gzipped file, bin size (-s) set to {binsize:n}.\n".format(binsize=n))
+                    "Reading from gzipped file, bin size (-s) set to {binsize:n}.\n".format(
+                        binsize=n))
         else:
             sys.stderr.write(
                 "Gzipped file detected. Reading file to determine bin size (-s).\n")
-            p1 = Popen(['gzip', '-dc', args.input.name], stdout=PIPE)
+            p1 = Popen(['gzip', '-dc', input_fh.name], stdout=PIPE)
             p2 = Popen(['wc', '-l'], stdin=p1.stdout, stdout=PIPE)
             p1.stdout.close()
             est_nlines, _ = p2.communicate()
@@ -177,34 +235,28 @@ def _run_analysis(args, priors, time_start):
                 sys.stderr.write(
                     "{est:,} reads in input file.\n".format(est=est_nlines))
     elif name == '<stdin>':
-        if args.binsize:
-            n = args.binsize
-        else:
-            n = 1
+        n = args.binsize if args.binsize else 1
         if not args.quiet:
             sys.stderr.write(
-                "Reading from <stdin>, bin size (-s) set to {binsize:n}.\n".format(binsize=n))
+                "Reading from <stdin>, bin size (-s) set to {binsize:n}.\n".format(
+                    binsize=n))
         est_nlines = None
+
     if est_nlines == 0:
         sys.exit("The input file appears empty. Please check the file for data.")
     elif est_nlines is not None:
-        # set up factor for sampling bin size
         if args.binsize:
             n = args.binsize
         else:
             nf = math.floor(est_nlines / args.nreads)
-            if nf >= 1:
-                n = int(nf)
-            else:
-                n = 1
+            n = int(nf) if nf >= 1 else 1
         if not args.quiet:
-            sys.stderr.write(
-                "Bin size (-s) set to {binsize:n}.\n".format(binsize=n))
+            sys.stderr.write("Bin size (-s) set to {binsize:n}.\n".format(binsize=n))
 
     if ext in ['.sam', '.bam']:
-        infile = Reader(args.input)
+        infile = Reader(input_fh)
     else:
-        infile = FastqReader(args.input, ext=ext)
+        infile = FastqReader(input_fh, ext=ext)
 
     read_len = defaultdict(int)
     cycle_nuc = defaultdict(lambda: defaultdict(int))
@@ -236,8 +288,8 @@ def _run_analysis(args, priors, time_start):
     percent_complete = 10
     start = args.leftlimit - 1
     stop = args.rightlimit if args.rightlimit > 0 else None
-    if (args.aligned_only or args.unaligned_only or args.ignore_qcfail) \
-            and not isinstance(infile, Reader):
+    is_aligned = isinstance(infile, Reader)
+    if (args.aligned_only or args.unaligned_only or args.ignore_qcfail) and not is_aligned:
         if not args.quiet:
             sys.stderr.write("--aligned-only, --unaligned-only and --ignore-qcfail "
                              "only apply to SAM/BAM input; ignoring for FASTQ.\n")
@@ -301,42 +353,54 @@ def _run_analysis(args, priors, time_start):
 
             if est_nlines is not None:
                 if (act_nlines / est_nlines) * 100 >= percent_complete:
-                    sys.stderr.write("Approximately {0:n}% complete at "
-                                     "read {1:,} in {2}\n".format(percent_complete,
-                                                                  act_nlines,
-                                                                  time.strftime('%H:%M:%S',
-                                                                                time.gmtime(time.time() - time_start))))
+                    sys.stderr.write(
+                        "Approximately {0:n}% complete at read {1:,} in {2}\n".format(
+                            percent_complete,
+                            act_nlines,
+                            time.strftime('%H:%M:%S', time.gmtime(time.time() - time_start))))
                     percent_complete += 10
             act_nlines += n
     finally:
         if ext == '.gz':
             infile.file.close()
-        elif isinstance(infile, Reader) and hasattr(infile, 'close'):
+        elif is_aligned and hasattr(infile, 'close'):
             infile.close()
 
     if act_nlines == 0:
         sys.exit("No reads were analysed (empty input or all reads filtered). "
                  "Please check the input and filters.\n")
 
-    positions = [k for k in sorted(cycle_qual.keys())]
+    positions = sorted(cycle_qual.keys())
     if not positions:
         sys.exit("No cycles remained after applying the left/right cycle "
                  "limits. Check the input read lengths and -ll/-rl.\n")
 
     basecalls = [cycle_nuc[k].keys() for k in sorted(cycle_nuc.keys())]
-    bases = set(itertools.chain.from_iterable(basecalls))
+    bases = sorted(set(itertools.chain.from_iterable(basecalls)))
     pad = padbases(bases)
     for counts in cycle_nuc.values():
         pad(counts)
 
     quantile_values = [0.05, 0.25, 0.5, 0.75, 0.95]
     quantiles = []
+    all_qual_counts = Counter()
     # replace ASCII quality with integer
     for _, v in sorted(cycle_qual.items()):
-        for q in tuple(v.keys()):  # py3 keys are iterator, so build a tuple to avoid recursion
+        for q in tuple(v.keys()):
             v[ord(str(q)) - 33] = v.pop(q)
-        line = [percentile(v, p) for p in quantile_values]
-        quantiles.append(line)
+        all_qual_counts.update(v)
+        quantiles.append([percentile(v, p) for p in quantile_values])
+
+    median_qual = weighted_median(all_qual_counts)
+    total_bases = sum(all_qual_counts.values())
+    q30_bases = sum(count for score, count in all_qual_counts.items() if score >= 30)
+    q30_rate = q30_bases / total_bases if total_bases > 0 else 0.0
+
+    total_gc_reads = sum(cycle_gc.values())
+    mean_gc = (
+        sum(gc_val * count for gc_val, count in cycle_gc.items()) / total_gc_reads
+        if total_gc_reads > 0 else 0.0
+    )
 
     # build kmer set of known adapter sequences
     adapter_kmers = set()
@@ -345,11 +409,11 @@ def _run_analysis(args, priors, time_start):
             adapter_kmers.add(kmer)
 
     # test for nonuniform kmer profiles and calculate obs/exp
-    observed_expected = dict()
+    observed_expected = {}
     all_kmers = [cycle_kmers[k].keys() for k in sorted(cycle_kmers.keys())]
     kmers = set(itertools.chain.from_iterable(all_kmers))
     bad_kmers = []
-    sequenced_bases = sum((l * count for l, count in read_len.items()))
+    sequenced_bases = sum(l * count for l, count in read_len.items())
     for kmer in kmers:
         kmer_counts = [(i, cycle_kmers[i][kmer])
                        for i in sorted(cycle_kmers.keys())]
@@ -357,7 +421,7 @@ def _run_analysis(args, priors, time_start):
             mul, (p ** kmer.count(b) for b, p in zip(('A', 'T', 'C', 'G', 'N'), priors)), 1)
         expected = expected_fraction * sequenced_bases
         observed_expected[kmer] = (
-            sum((count for _, count in kmer_counts)) / expected if expected > 0 else 0.0
+            sum(count for _, count in kmer_counts) / expected if expected > 0 else 0.0
         )
         if len(kmer_counts) >= 2:
             slope, _, _, p_value, _ = stats.linregress(*zip(*kmer_counts))
@@ -368,106 +432,266 @@ def _run_analysis(args, priors, time_start):
     pos_gc = []
     for i in positions:
         try:
-            pg = sum([cycle_nuc[i]['C'], cycle_nuc[i]['G']]) / sum([cycle_nuc[i]['C'],
-                                                                    cycle_nuc[i]['G'],
-                                                                    cycle_nuc[i]['A'],
-                                                                    cycle_nuc[i]['T']]) * 100
+            pg = sum([cycle_nuc[i]['C'], cycle_nuc[i]['G']]) / sum([
+                cycle_nuc[i]['C'],
+                cycle_nuc[i]['G'],
+                cycle_nuc[i]['A'],
+                cycle_nuc[i]['T'],
+            ]) * 100
         except ZeroDivisionError:
             pg = 0  # https://github.com/mdshw5/fastqp/issues/26
         pos_gc.append(pg)
 
-    # Open the text output only after the analysis succeeded, so an invalid or
-    # empty input cannot truncate an existing output file.
-    owns_text = False
-    if args.text == '-':
-        text_fh = sys.stdout
-    else:
-        text_fh = open(args.text, 'w')
-        owns_text = True
+    detected_type = ext.lstrip('.') if ext else 'stdin'
+    params = {
+        'nreads': args.nreads,
+        'binsize': args.binsize,
+        'kmer': args.kmer,
+        'leftlimit': args.leftlimit,
+        'rightlimit': args.rightlimit,
+        'type': detected_type,
+        'base_probs': list(priors),
+        'count_duplicates': bool(args.count_duplicates),
+        'aligned_only': bool(args.aligned_only),
+        'unaligned_only': bool(args.unaligned_only),
+        'ignore_qcfail': bool(args.ignore_qcfail),
+    }
 
-    try:
-        # see http://vita.had.co.nz/papers/tidy-data.pdf
-        text_fh.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
-            row=sample_name, column='reads', pos='None', value=act_nlines))
+    qc_checks = {
+        'median_qual': {
+            'value': median_qual,
+            'threshold': args.median_qual,
+            'status': 'fail' if median_qual < args.median_qual else 'pass',
+        },
+        'kmers': {
+            'count': len(bad_kmers),
+            'flagged': [
+                {'kmer': kmer, 'slope': float(slope), 'p_value': float(p_value)}
+                for kmer, slope, p_value in bad_kmers
+            ],
+            'status': 'fail' if bad_kmers else 'pass',
+        },
+    }
+    qc_warnings = []
+    for kmer in bad_kmers:
+        qc_warnings.append(
+            "KmerWarning: kmer %s has a non-uniform profile (slope = %s, p = %s)." % kmer
+        )
+    if median_qual < args.median_qual:
+        qc_warnings.append(
+            "QualityWarning: median base quality score is %s." % median_qual
+        )
 
-        for cycle, count in read_len.items():
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name, column='read_len', pos=cycle,
-                                                                         value=count))
+    elapsed = time.time() - time_start
+    return AnalysisResult(
+        sample=sample_name,
+        reads=act_nlines,
+        params=params,
+        positions=positions,
+        read_len=read_len,
+        quantiles=quantiles,
+        bases=bases,
+        cycle_nuc=cycle_nuc,
+        cycle_qual=cycle_qual,
+        pos_gc=pos_gc,
+        cycle_gc=cycle_gc,
+        cycle_kmers=cycle_kmers,
+        observed_expected=observed_expected,
+        bad_kmers=bad_kmers,
+        adapter_kmers=adapter_kmers,
+        cycle_mismatch=cycle_mismatch,
+        is_aligned=is_aligned,
+        duplicates=duplicates,
+        count_duplicates=bool(args.count_duplicates),
+        median_qual=median_qual,
+        mean_gc=mean_gc,
+        q30_rate=q30_rate,
+        median_qual_threshold=args.median_qual,
+        elapsed=elapsed,
+        qc_checks=qc_checks,
+        qc_warnings=qc_warnings,
+    )
 
-        for i, position in enumerate(positions):
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='q05', pos=position,
-                                                                         value=quantiles[i][0]))
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='q25', pos=position,
-                                                                         value=quantiles[i][1]))
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='q50', pos=position,
-                                                                         value=quantiles[i][2]))
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='q75', pos=position,
-                                                                         value=quantiles[i][3]))
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='q95', pos=position,
-                                                                         value=quantiles[i][4]))
-        for base in bases:
-            for position in positions:
-                text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                             column=base, pos=position,
-                                                                             value=cycle_nuc[position][base]))
-        for i, position in enumerate(positions):
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='pos_gc', pos=position,
-                                                                         value=pos_gc[i]))
-        for i in range(101):
-            text_fh.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(row=sample_name,
-                                                                         column='read_gc', pos=i,
-                                                                         value=cycle_gc[i]))
 
-        for kmer, obs_exp in sorted(observed_expected.items(), key=lambda x: x[1]):
-            text_fh.write("{row}\t{column}\t{pos}\t{value:n}\n".format(row=sample_name,
-                                                                       column=kmer, pos='None',
-                                                                       value=obs_exp))
+def write_tsv(result, stream):
+    """Write headerless tidy 4-column TSV rows for ``result`` to ``stream``."""
+    sample_name = result.sample
+    stream.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
+        row=sample_name, column='reads', pos='None', value=result.reads))
 
-        if args.count_duplicates:
-            text_fh.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
-                row=sample_name, column='duplicate', pos='None', value=duplicates / act_nlines))
-    finally:
-        if owns_text:
-            text_fh.close()
+    for cycle, count in result.read_len.items():
+        stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+            row=sample_name, column='read_len', pos=cycle, value=count))
 
-    from zipfile import ZipFile
-    with ZipFile(args.output + '.zip', mode='w') as zip_archive:
+    for i, position in enumerate(result.positions):
+        for col, q_val in zip(('q05', 'q25', 'q50', 'q75', 'q95'), result.quantiles[i]):
+            stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+                row=sample_name, column=col, pos=position, value=q_val))
+
+    for base in result.bases:
+        for position in result.positions:
+            stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+                row=sample_name, column=base, pos=position,
+                value=result.cycle_nuc[position][base]))
+
+    for i, position in enumerate(result.positions):
+        stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+            row=sample_name, column='pos_gc', pos=position, value=result.pos_gc[i]))
+
+    for i in range(101):
+        stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+            row=sample_name, column='read_gc', pos=i, value=result.cycle_gc[i]))
+
+    for kmer, obs_exp in sorted(result.observed_expected.items(), key=lambda x: x[1]):
+        stream.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
+            row=sample_name, column=kmer, pos='None', value=obs_exp))
+
+    if result.count_duplicates:
+        stream.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
+            row=sample_name, column='duplicate', pos='None',
+            value=result.duplicate_rate))
+
+
+def result_to_dict(result):
+    """Serialize ``AnalysisResult`` into the versioned JSON / MultiQC schema."""
+    dup_rate = result.duplicate_rate
+    pct_duplicates = round(dup_rate * 100.0, 4) if dup_rate is not None else None
+    return {
+        'schema_version': JSON_SCHEMA_VERSION,
+        'fastqp_version': __version__,
+        'sample': result.sample,
+        'reads': result.reads,
+        'params': result.params,
+        'summary': {
+            'total_reads': result.reads,
+            'median_qual': result.median_qual,
+            'mean_gc': round(result.mean_gc, 4),
+            'q30_rate': round(result.q30_rate, 6),
+            'pct_duplicates': pct_duplicates,
+            'kmer_warnings': len(result.bad_kmers),
+        },
+        'read_lengths': {
+            str(cycle): int(count)
+            for cycle, count in sorted(result.read_len.items())
+        },
+        'quality': {
+            str(position): {
+                'q05': result.quantiles[i][0],
+                'q25': result.quantiles[i][1],
+                'q50': result.quantiles[i][2],
+                'q75': result.quantiles[i][3],
+                'q95': result.quantiles[i][4],
+            }
+            for i, position in enumerate(result.positions)
+        },
+        'bases': {
+            str(position): {
+                base: int(result.cycle_nuc[position][base])
+                for base in result.bases
+            }
+            for position in result.positions
+        },
+        'gc': {
+            'per_cycle': {
+                str(position): round(float(result.pos_gc[i]), 4)
+                for i, position in enumerate(result.positions)
+            },
+            'read_gc': {
+                str(i): int(result.cycle_gc[i])
+                for i in range(101)
+            },
+        },
+        'kmers': {
+            kmer: {'obs_exp': float(obs_exp)}
+            for kmer, obs_exp in sorted(result.observed_expected.items(), key=lambda x: x[1])
+        },
+        'duplicates': {
+            'enabled': result.count_duplicates,
+            'rate': dup_rate,
+            'count': result.duplicates if result.count_duplicates else None,
+            'method': 'bloom' if result.count_duplicates else None,
+        },
+        'qc': {
+            'status': result.qc_status,
+            'warnings': list(result.qc_warnings),
+            'checks': result.qc_checks,
+        },
+    }
+
+
+def write_json(result, stream):
+    """Write ``result`` as formatted JSON to ``stream``."""
+    json.dump(result_to_dict(result), stream, indent=2)
+    stream.write('\n')
+
+
+def write_figures(result, output_base):
+    """Render all plots for ``result`` into ``<output_base>.zip``."""
+    with ZipFile(output_base + '.zip', mode='w') as zip_archive:
         fig_kw = {'figsize': (8, 6)}
-        qualplot(positions, quantiles, zip_archive, fig_kw)
-        median_qual = qualdist(cycle_qual.values(), zip_archive, fig_kw)
-        qualmap(cycle_qual, zip_archive, fig_kw)
-        depthplot(read_len, zip_archive, fig_kw)
-        gcplot(positions, pos_gc, zip_archive, fig_kw)
-        gcdist(cycle_gc, zip_archive, fig_kw)
-        nucplot(positions, bases, cycle_nuc, zip_archive, fig_kw)
-        kmerplot(positions, cycle_kmers, zip_archive, [fields[0] for fields in bad_kmers], fig_kw)
-        adaptermerplot(positions, cycle_kmers,
-                       adapter_kmers, zip_archive, fig_kw)
-        if isinstance(infile, Reader):
-            mismatchplot(positions, cycle_mismatch, zip_archive, fig_kw)
-    time_finish = time.time()
-    elapsed = time_finish - time_start
-    if not args.quiet:
-        sys.stderr.write("There were {counts:,} reads in the file. Analysis finished in {sec}.\n".format(counts=act_nlines,
-                                                                                                         sec=time.strftime('%H:%M:%S',
-                                                                                                                           time.gmtime(elapsed))
-                                                                                                         ))
-        if len(bad_kmers) > 0:
-            for kmer in bad_kmers:
-                sys.stderr.write(
-                    "KmerWarning: kmer %s has a non-uniform profile (slope = %s, p = %s).\n" % (kmer))
-        if median_qual < args.median_qual:
-            sys.stderr.write(
-                "QualityWarning: median base quality score is %s.\n" % median_qual)
+        qualplot(result.positions, result.quantiles, zip_archive, fig_kw)
+        qualdist(result.cycle_qual.values(), zip_archive, fig_kw)
+        qualmap(result.cycle_qual, zip_archive, fig_kw)
+        depthplot(result.read_len, zip_archive, fig_kw)
+        gcplot(result.positions, result.pos_gc, zip_archive, fig_kw)
+        gcdist(result.cycle_gc, zip_archive, fig_kw)
+        nucplot(result.positions, set(result.bases), result.cycle_nuc, zip_archive, fig_kw)
+        kmerplot(result.positions, result.cycle_kmers, zip_archive,
+                 [fields[0] for fields in result.bad_kmers], fig_kw)
+        adaptermerplot(result.positions, result.cycle_kmers,
+                       result.adapter_kmers, zip_archive, fig_kw)
+        if result.is_aligned:
+            mismatchplot(result.positions, result.cycle_mismatch, zip_archive, fig_kw)
 
 
-def main(ext_args=None):
+def emit_summary(result, quiet=False):
+    """Write run summary and QC warnings to stderr unless ``quiet`` is set."""
+    if quiet:
+        return
+    sys.stderr.write(
+        "There were {counts:,} reads in the file. Analysis finished in {sec}.\n".format(
+            counts=result.reads,
+            sec=time.strftime('%H:%M:%S', time.gmtime(result.elapsed))))
+    for warning in result.qc_warnings:
+        sys.stderr.write(warning + '\n')
+
+
+def _write_output(path, writer, result):
+    if path == '-':
+        writer(result, sys.stdout)
+    else:
+        with open(path, 'w') as fh:
+            writer(result, fh)
+
+
+def run(arguments):
+    """Read FASTQ or SAM/BAM, tabulate metrics, and write requested outputs.
+
+    ``arguments`` is a dictionary so callers can invoke this programmatically.
+    """
+    args = _normalize_args(arguments)
+    text_target = args.text
+    json_target = args.json
+    if text_target is None and json_target is None:
+        text_target = '-'
+    if text_target == '-' and json_target == '-':
+        sys.exit("Cannot write both --text and --json to stdout (-).\n")
+
+    time_start = time.time()
+    result = analyze(arguments)
+
+    if text_target is not None:
+        _write_output(text_target, write_tsv, result)
+    if json_target is not None:
+        _write_output(json_target, write_json, result)
+
+    write_figures(result, args.output)
+    result.elapsed = time.time() - time_start
+    emit_summary(result, quiet=args.quiet)
+    return result
+
+
+def build_parser():
     parser = argparse.ArgumentParser(
         prog='fastqp', description="simple NGS read quality assessment using Python")
     parser.add_argument(
@@ -482,8 +706,12 @@ def main(ext_args=None):
                         help='length of kmer for over-represented kmer counts (default: %(default)s)')
     parser.add_argument('-o', '--output', type=str, default='fastqp_figures',
                         help="base name for the output ZIP of figures (default: %(default)s)")
-    parser.add_argument('-e', '--text', type=str, default='-',
-                        help="file name for tidy text output, or - for stdout (default: %(default)s)")
+    parser.add_argument('-e', '--text', type=str, default=None,
+                        help="file name for tidy text output, or - for stdout "
+                             "(default: - unless --json is specified)")
+    parser.add_argument('-j', '--json', type=str, default=None,
+                        help="file name for versioned JSON output (recommended MultiQC naming: "
+                             "<sample>.fastqp.json), or - for stdout (default: %(default)s)")
     parser.add_argument('-t', '--type', type=str, default=None,
                         choices=['fastq', 'gz', 'sam', 'bam'], help="file type (default: auto)")
     parser.add_argument('-ll', '--leftlimit', type=int, default=1,
@@ -510,13 +738,18 @@ def main(ext_args=None):
     parser.add_argument('--ignore-qcfail', action="store_true", default=False,
                         help="skip reads flagged as vendor QC fail (SAM/BAM FLAG 0x200; "
                              "no effect on FASTQ) (default: %(default)s)")
+    return parser
 
-    if ext_args:
+
+def main(ext_args=None):
+    parser = build_parser()
+    if ext_args is not None:
         args = parser.parse_args(ext_args)
     else:
         args = parser.parse_args()
     arguments = vars(args)
     run(arguments)
+
 
 if __name__ == "__main__":
     main()
