@@ -181,7 +181,7 @@ Output
   ```json
   {
     "schema_version": 1,
-    "fastqp_version": "0.3.6",
+    "fastqp_version": "0.4.0",
     "sample": "sample1",
     "reads": 1000,
     "params": { "...": "..." },

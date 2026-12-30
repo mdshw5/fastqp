@@ -3,7 +3,7 @@
 Classes and functions for quality assessment of FASTQ and SAM format NGS reads
 """
 
-__version__ = "0.3.6"
+__version__ = "0.4.0"
 
 import sys
 import os
