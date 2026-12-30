@@ -523,28 +523,96 @@ def gcdist(counts, filename, fig_kw):
     add_figure_to_archive(fig, filename, 'gc_distribution.png')
 
 
-def mbiasplot(positions, conv_dict, filename, fig_kw):
-    """Plot per-cycle CpG methylation bias (M-bias) from bisulfite conversion counts."""
-    top_strand_c = conv_dict['C']
-    bot_strand_c = conv_dict['G']
-    methyl_values = [(top_strand_c[pos]['C'] + bot_strand_c[pos]['G']) /
-                     (top_strand_c[pos]['Y'] + bot_strand_c[pos]['R'] +
-                      top_strand_c[pos]['C'] + bot_strand_c[pos]['G'] + 0.1)
-                     for pos in positions]
+def mbiasplot(positions, meth_stats, filename, fig_kw):
+    """Plot per-cycle CpG and non-CpG cytosine methylation percentages (M-bias)."""
+    cpg_x, cpg_y = [], []
+    non_cpg_x, non_cpg_y = [], []
+    for pos in positions:
+        metrics = meth_stats.cycle_metrics(pos)
+        if not metrics:
+            continue
+        if metrics['cpg_meth_pct'] is not None:
+            cpg_x.append(pos)
+            cpg_y.append(metrics['cpg_meth_pct'])
+        if metrics['non_cpg_meth_pct'] is not None:
+            non_cpg_x.append(pos)
+            non_cpg_y.append(metrics['non_cpg_meth_pct'])
+    if not cpg_x and not non_cpg_x:
+        return
     fig, axes = plt.subplots(nrows=1, **fig_kw)
-    axes.plot(positions, methyl_values, color='red')
+    if cpg_x:
+        axes.plot(cpg_x, cpg_y, color='red', label='CpG')
+    if non_cpg_x:
+        axes.plot(non_cpg_x, non_cpg_y, color=(0.1, 0.6, 0.8), label='Non-CpG')
     x1, x2, y1, y2 = axes.axis()
-    axes.axis((x1, x2, 0, 1))
+    axes.axis((x1, x2, 0, 100))
     axes.yaxis.grid(
         True, which='major', **{
             'color': 'gray',
             'linestyle': ':'
         })
     axes.set_axisbelow(True)
+    axes.legend(loc='best')
     axes.set_title('Methylation bias (M-Bias)')
     axes.set_xlabel('Cycle')
-    axes.set_ylabel('Bias')
+    axes.set_ylabel('Methylation (%)')
     add_figure_to_archive(fig, filename, 'cycle_specific_methylation_bias.png')
+
+
+def convplot(positions, meth_stats, filename, fig_kw):
+    """Plot per-cycle cytosine conversion percentages (non-CpG and all-C)."""
+    non_cpg_x, non_cpg_y = [], []
+    all_x, all_y = [], []
+    for pos in positions:
+        metrics = meth_stats.cycle_metrics(pos)
+        if not metrics:
+            continue
+        all_x.append(pos)
+        all_y.append(metrics['all_c_conv_pct'])
+        if metrics['non_cpg_conv_pct'] is not None:
+            non_cpg_x.append(pos)
+            non_cpg_y.append(metrics['non_cpg_conv_pct'])
+    if not all_x:
+        return
+    fig, axes = plt.subplots(nrows=1, **fig_kw)
+    if non_cpg_x:
+        axes.plot(non_cpg_x, non_cpg_y, color=(0.1, 0.6, 0.8), label='Non-CpG conversion')
+    axes.plot(all_x, all_y, color='gray', linestyle='--', label='All-C conversion')
+    x1, x2, y1, y2 = axes.axis()
+    axes.axis((x1, x2, 0, 100))
+    axes.yaxis.grid(
+        True, which='major', **{
+            'color': 'gray',
+            'linestyle': ':'
+        })
+    axes.set_axisbelow(True)
+    axes.legend(loc='best')
+    axes.set_title('Cytosine conversion by cycle')
+    axes.set_xlabel('Cycle')
+    axes.set_ylabel('Conversion (%)')
+    add_figure_to_archive(fig, filename, 'cycle_specific_cytosine_conversion.png')
+
+
+def methdist(counts, filename, fig_kw):
+    """Plot the distribution of per-read methyl-C percentage across reads."""
+    if not counts or sum(counts.values()) == 0:
+        return
+    fig, axes = plt.subplots(nrows=1, **fig_kw)
+    x = tuple(range(101))
+    y = [counts.get(n, 0) for n in x]
+    axes.bar(x, y, color=(0.8, 0.25, 0.25))
+    axes.yaxis.grid(
+        True, which='major', **{
+            'color': 'gray',
+            'linestyle': ':'
+        })
+    axes.set_axisbelow(True)
+    x1, x2, y1, y2 = axes.axis()
+    axes.axis((-1, 101, 0, max(y2, 1)))
+    axes.set_title('Per-read methyl-C content distribution')
+    axes.set_xlabel('Methyl-C content (%)')
+    axes.set_ylabel('Number of reads')
+    add_figure_to_archive(fig, filename, 'methylation_distribution.png')
 
 
 def kmerplot(positions, counts, filename, top_kmers, fig_kw):

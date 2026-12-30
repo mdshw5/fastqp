@@ -65,19 +65,29 @@ def test_cpg_map():
 
 
 def test_sam_tag_helpers_and_cigar():
-    assert encode_tag('YM', 'Z', '#""9O"1@!J') == 'YM:Z:#""9O"1@!J'
-    assert decode_tag('YM:Z:#""9O"1@!J') == ('YM', 'Z', '#""9O"1@!J')
+    assert encode_tag('MM', 'Z', 'C+m,0;') == 'MM:Z:C+m,0;'
+    assert decode_tag('MM:Z:C+m,0;') == ('MM', 'Z', 'C+m,0;')
+    assert decode_tag('ML:B:C,204,51') == ('ML', 'B', [204, 51])
+    assert decode_tag('ML:B:C') == ('ML', 'B', [])
+    assert decode_tag('XF:B:f,0.25,0.75') == ('XF', 'B', [0.25, 0.75])
+    assert decode_tag('XH:H:01AB') == ('XH', 'H', '01AB')
     assert decode_tag('XS:i:5') == ('XS', 'i', 5)
-    assert parse_sam_tags(['XS:i:5', 'MD:Z:10']) == {
+    assert parse_sam_tags(['XS:i:5', 'MD:Z:10', 'ML:B:C,255,0']) == {
         'XS': ('i', 5),
         'MD': ('Z', '10'),
+        'ML': ('B', [255, 0]),
     }
-    with pytest.raises(NotImplementedError):
-        decode_tag('XH:H:01AB')
-    with pytest.raises(NotImplementedError):
-        decode_tag('XB:B:i,1,2')
     unmapped = Sam(('r1', '4', '*', '0', '0', '*', '*', '0', '0', 'ACGT', 'IIII'))
     assert list(unmapped.cigar_split()) == [(0, None)]
+
+
+def test_proprietary_remnants_removed():
+    import fastqp as fq
+    assert not hasattr(fq, 'Stats')
+    read = Fastq(name='r1', seq='ACGT', strand='+', qual='IIII')
+    assert not hasattr(read, 'conv')
+    sam = Sam(('r1', '0', 'chr1', '1', '60', '4M', '*', '0', '0', 'ACGT', 'IIII'))
+    assert not hasattr(sam, 'conv')
 
 
 def test_fastqreader_iteration_and_subsample(example_fastq):

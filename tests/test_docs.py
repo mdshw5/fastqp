@@ -38,11 +38,6 @@ def test_analysis_modules_doc_covers_all_plot_outputs():
         doc_text = fh.read()
     plots_source = inspect.getsource(plots)
     png_names = sorted(set(re.findall(r"'([a-z0-9_]+\.png)'", plots_source)))
-    # mbiasplot is a legacy bisulfite helper not wired into the CLI
-    expected_pngs = [
-        name for name in png_names
-        if name != 'cycle_specific_methylation_bias.png'
-    ]
-    assert expected_pngs
-    missing = [name for name in expected_pngs if name not in doc_text]
+    assert png_names
+    missing = [name for name in png_names if name not in doc_text]
     assert missing == [], 'Plot PNGs missing from docs/analysis_modules.md: %s' % missing

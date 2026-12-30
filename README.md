@@ -20,6 +20,7 @@ Features
 - Tracks kmers for the entire input file and reports over-represented kmers
 - Optional sequence duplication rate over the entire input file (Bloom filters)
 - Plots base call reference mismatches for aligned reads
+- Summarizes cytosine methylation and conversion from SAM/BAM tags (SAMtags `MM`/`ML`/`MN`, including [bobbypin](https://github.com/mdshw5/bobbypin), and Bismark `XM`)
 - Optionally ignores reads flagged as vendor QC-fail in SAM/BAM input
 
 Requirements
@@ -53,6 +54,8 @@ usage: fastqp [-h] [-m FILE] [-q] [-a NAME] [-p BASE_PROBS]
               [--min-q30-rate MIN_Q30_RATE] [--qc-config FILE] [--fail-on-qc]
               [-s BINSIZE | -n NREADS | -d]
               [--aligned-only | --unaligned-only] [--ignore-qcfail]
+              [--methylation] [--methylation-format {auto,samtags,bismark}]
+              [--meth-threshold METH_THRESHOLD]
               [input ...]
 
 simple NGS read quality assessment using Python
@@ -127,6 +130,15 @@ options:
   --unaligned-only      only unaligned reads (default: False)
   --ignore-qcfail       skip reads flagged as vendor QC fail (SAM/BAM FLAG
                         0x200; no effect on FASTQ) (default: False)
+  --methylation         summarize cytosine methylation and conversion
+                        statistics from SAM/BAM tags (SAMtags MM/ML/MN
+                        including bobbypin, or Bismark XM) (default: False)
+  --methylation-format {auto,samtags,bismark}
+                        methylation tag format to decode when --methylation is
+                        enabled (default: auto)
+  --meth-threshold METH_THRESHOLD
+                        minimum ML/255 probability in [0, 1] to call a SAMtags
+                        MM/ML site methylated (default: 0.5)
 ```
 
 Output
@@ -141,14 +153,16 @@ Output
   `cycle_specific_gc.png`, `gc_distribution.png`,
   `cycle_specific_base_composition.png`, `cycle_specific_kmers.png` and
   `cycle_specific_potiential_adapter_kmers.png`. SAM/BAM input also produces
-  `cycle_specific_base_mismatches.png`.
+  `cycle_specific_base_mismatches.png`, and `--methylation` adds
+  `cycle_specific_methylation_bias.png`,
+  `cycle_specific_cytosine_conversion.png`, and `methylation_distribution.png`.
 * **Tidy statistics (`-e/--text`)**: a headerless, tab-separated, four-column
   table written to `--text` (default: standard output unless `--json` is
   specified; use `-e FILE` for a file):
 
   | sample | observation | cycle | value |
   |--------|-------------|-------|-------|
-  | sample name | `reads`, `read_len`, `q05`–`q95`, `A`/`C`/`G`/`T`/..., `pos_gc`, `read_gc`, kmer, `duplicate` | cycle number or `None` | numeric value |
+  | sample name | `reads`, `read_len`, `q05`–`q95`, `A`/`C`/`G`/`T`/..., `pos_gc`, `read_gc`, kmer, `duplicate`, `cpg_meth`, `non_cpg_conv`, `cytosine_conv`, `read_meth` | cycle number or `None` | numeric value |
 
   Rows from multiple runs can be concatenated (the sample name is the first
   column), which makes it easy to load them into R, Spotfire or similar tools:

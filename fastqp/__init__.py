@@ -83,12 +83,11 @@ class Fastq:
     """
     A class to hold features from fastq reads.
     """
-    def __init__(self, name='', seq='', strand='+', qual='', conv=None):
+    def __init__(self, name='', seq='', strand='+', qual=''):
         self.name = name
         self.seq = seq
         self.strand = strand
         self.qual = qual
-        self.conv = conv
         self.i = int()
         assert isinstance(name, str)
         assert isinstance(seq, str)
@@ -105,12 +104,8 @@ class Fastq:
             raise StopIteration()
 
     def __getitem__(self, key):
-        if self.conv:
-            return self.__class__(self.name, self.seq[key], self.strand,
-                                  self.qual[key], self.conv[key])
-        else:
-            return self.__class__(self.name, self.seq[key], self.strand,
-                                  self.qual[key])
+        return self.__class__(self.name, self.seq[key], self.strand,
+                              self.qual[key])
 
     def __next__(self):
         return self.next()
@@ -121,11 +116,7 @@ class Fastq:
     def __str__(self):
         if self.name[0] != '@':
             self.name = ''.join(['@', self.name])
-        if self.conv:
-            return '\n'.join(['{0}:YM:Z:{1}'.format(self.name, self.conv),
-                              self.seq, self.strand, self.qual]) + '\n'
-        else:
-            return '\n'.join([self.name, self.seq, self.strand, self.qual]) + '\n'
+        return '\n'.join([self.name, self.seq, self.strand, self.qual]) + '\n'
 
     def __len__(self):
         return len(self.seq)
@@ -219,10 +210,6 @@ class Sam(object):
             yield int("".join(n)), "".join(next(cig_iter)[1])
 
     @property
-    def conv(self):
-        return self['YM']
-
-    @property
     def cigars(self):
         if not self._cigars:
             self._cigars = tuple(self.cigar_split())
@@ -289,12 +276,7 @@ class FastqReader:
             seq = next(self.file).strip()
             strand = next(self.file).strip()
             qual = next(self.file).strip()
-            if name.count(':YM:Z:') > 0:
-                tag, dtype, data = name.split(':')[-3:]
-                name = ':'.join(name.split(':')[:-3])
-                return Fastq(name=name, seq=seq, strand=strand, qual=qual, conv=data)
-            else:
-                return Fastq(name=name, seq=seq, strand=strand, qual=qual)
+            return Fastq(name=name, seq=seq, strand=strand, qual=qual)
         except StopIteration:
             raise StopIteration
 
@@ -310,12 +292,7 @@ class FastqReader:
                 strand = line.strip()
             elif i % n == 3:
                 qual = line.strip()
-                if name.count(':YM:Z:') > 0:
-                    tag, dtype, data = name.split(':')[-3:]
-                    name = ':'.join(name.split(':')[:-3])
-                    yield Fastq(name=name, seq=seq, strand=strand, qual=qual, conv=data)
-                else:
-                    yield Fastq(name=name, seq=seq, strand=strand, qual=qual)
+                yield Fastq(name=name, seq=seq, strand=strand, qual=qual)
 
     def fileno(self):
         return self.file.fileno()
@@ -395,43 +372,6 @@ class BamReaderSamtools(Reader):
         self.p.wait()
 
 
-class Stats:
-    """ Counter for characterization of NGS reads
-    """
-    def __init__(self):
-        self.depth = defaultdict(int)
-        self.nuc = defaultdict(lambda: defaultdict(int))
-        self.qual = defaultdict(lambda: defaultdict(int))
-        self.gc = defaultdict(int)
-        self.kmers = Counter(defaultdict(int))
-        self.conv = defaultdict(lambda: defaultdict(int))
-
-    def evaluate(self, seq, qual, conv=None):
-        """ Evaluate read object at each position, and fill in nuc and qual dictionaries """
-        self.gc[gc(seq)] += 1
-        if conv:
-            cpgs = cpg_map(seq)
-        for i in range(1, len(seq) + 1):
-            self.depth[i] += 1
-            self.nuc[i][seq[i-1]] += 1
-            self.qual[i][qual[i-1]] += 1
-            if conv:
-                if cpgs[i-1] != 'N':
-                    self.conv[i][conv[i-1]] += 1
-
-    def kmercount(self, seq, k=5):
-        """ Count all kmers of k length in seq and update kmer counter.
-        """
-        for kmer in window(seq, n=k):
-            self.kmers[kmer] += 1
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        pass
-
-
 def bam_read_count(bamfile):
     """ Return a tuple of the number of mapped and unmapped reads in a bam file """
     p = Popen(['samtools', 'idxstats', bamfile], stdout=PIPE)
@@ -451,8 +391,8 @@ def parse_sam_tags(tagfields):
 
 def encode_tag(tag, data_type, data):
     """ Write a SAM tag in the format ``TAG:TYPE:data``
-    >>> encode_tag('YM', 'Z', '#""9O"1@!J')
-    'YM:Z:#""9O"1@!J'
+    >>> encode_tag('MM', 'Z', 'C+m,0;')
+    'MM:Z:C+m,0;'
     """
     value = ':'.join(list((tag.upper(), data_type.upper(), data)))
     return value
@@ -463,23 +403,36 @@ def decode_tag(tag):
 
     TYPE in A, i, f, Z, H, B
 
-    >>> decode_tag('YM:Z:#""9O"1@!J')
-    ('YM', 'Z', '#""9O"1@!J')
+    >>> decode_tag('MM:Z:C+m,0;')
+    ('MM', 'Z', 'C+m,0;')
+    >>> decode_tag('ML:B:C,204,51')
+    ('ML', 'B', [204, 51])
     >>> decode_tag('XS:i:5')
     ('XS', 'i', 5)
     """
-    values = tag.split(':')
-    if len(values) != 3:
-        values = (values[0], values[1], ':'.join(values[2:]))
-    if values[1] == 'i':
-        values[2] = int(values[2])
-    elif values[1] == 'f':
-        values[2] = float(values[2])
-    elif values[1] == 'H':
-        raise NotImplementedError("Hex array SAM tags are currently not parsed.")
-    elif values[1] == 'B':
-        raise NotImplementedError("Byte array SAM tags are currently not parsed.")
-    return tuple(values)
+    parts = tag.split(':', 2)
+    if len(parts) != 3:
+        raise ValueError("Malformed SAM tag: %r" % (tag,))
+    name, data_type, data = parts
+    if data_type == 'i':
+        return (name, data_type, int(data))
+    elif data_type == 'f':
+        return (name, data_type, float(data))
+    elif data_type in ('A', 'Z', 'H'):
+        return (name, data_type, data)
+    elif data_type == 'B':
+        fields = data.split(',')
+        subtype = fields[0]
+        if subtype == 'f':
+            convert = float
+        elif subtype in ('c', 'C', 's', 'S', 'i', 'I'):
+            convert = int
+        else:
+            raise ValueError("Unsupported SAM B array subtype %r in tag %r" % (subtype, tag))
+        values = [convert(v) for v in fields[1:] if v != '']
+        return (name, 'B', values)
+    else:
+        raise ValueError("Unsupported SAM tag type %r in tag %r" % (data_type, tag))
 
 
 def gc(seq):
