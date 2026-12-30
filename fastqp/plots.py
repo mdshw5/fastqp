@@ -300,6 +300,7 @@ viridis_cm = LinearSegmentedColormap.from_list('viridis', viridis_data)
 
 
 def qualplot(positions, quantiles, filename, fig_kw):
+    """Plot per-cycle Phred quality score quantiles (5/25/50/75/95%) to ``filename``."""
     Q0 = [q[0] for q in quantiles]
     Q1 = [q[1] for q in quantiles]
     Q2 = [q[2] for q in quantiles]
@@ -334,6 +335,7 @@ def qualplot(positions, quantiles, filename, fig_kw):
 
 
 def qualdist(qualities, filename, fig_kw):
+    """Plot cumulative Phred quality score counts and return the exact weighted median."""
     fig = plt.figure(**fig_kw)
     ax = fig.add_subplot(111)
     fig.subplots_adjust(top=0.85)
@@ -357,6 +359,7 @@ def qualdist(qualities, filename, fig_kw):
 
 
 def qualmap(qualities, filename, fig_kw):
+    """Plot a 2D heatmap of Phred quality score counts by sequencing cycle."""
     fig = plt.figure(**fig_kw)
     ax = fig.add_subplot(111)
     counts = Counter()
@@ -393,6 +396,7 @@ def qualmap(qualities, filename, fig_kw):
 
 
 def nucplot(positions, nucs, counts, filename, fig_kw):
+    """Plot per-cycle nucleotide composition percentages across observed IUPAC bases."""
     nuc_order = [
         'A', 'T', 'C', 'G', 'N', 'M', 'R', 'W', 'S', 'Y', 'K', 'V', 'H', 'D',
         'B'
@@ -442,6 +446,7 @@ def nucplot(positions, nucs, counts, filename, fig_kw):
 
 
 def depthplot(lengths, filename, fig_kw):
+    """Plot the read length distribution as a bar chart."""
     fig, axes = plt.subplots(nrows=1, **fig_kw)
     max_len = max(lengths.keys())
     x = tuple(range(max_len + 1))
@@ -458,6 +463,7 @@ def depthplot(lengths, filename, fig_kw):
 
 
 def gcplot(positions, cycle_gc, filename, fig_kw):
+    """Plot per-cycle GC percentage across sequencing cycles."""
     fig, axes = plt.subplots(nrows=1, **fig_kw)
     axes.plot(positions, cycle_gc, color=(0.1, 0.6, 0.8))
     x1, x2, y1, y2 = axes.axis()
@@ -475,6 +481,7 @@ def gcplot(positions, cycle_gc, filename, fig_kw):
 
 
 def gcdist(counts, filename, fig_kw):
+    """Plot per-read GC% counts alongside a theoretical Normal distribution."""
     m = int(
         sum([k * v for k, v in zip(counts.keys(), counts.values())]) / sum(
             counts.values()))
@@ -517,6 +524,7 @@ def gcdist(counts, filename, fig_kw):
 
 
 def mbiasplot(positions, conv_dict, filename, fig_kw):
+    """Plot per-cycle CpG methylation bias (M-bias) from bisulfite conversion counts."""
     top_strand_c = conv_dict['C']
     bot_strand_c = conv_dict['G']
     methyl_values = [(top_strand_c[pos]['C'] + bot_strand_c[pos]['G']) /
@@ -540,6 +548,7 @@ def mbiasplot(positions, conv_dict, filename, fig_kw):
 
 
 def kmerplot(positions, counts, filename, top_kmers, fig_kw):
+    """Plot per-cycle k-mer percentages, highlighting non-uniform ``top_kmers``."""
     all_kmers = [counts[k].keys() for k in sorted(counts.keys())]
     kmers = set(list(itertools.chain.from_iterable(all_kmers)))
     if not kmers:
@@ -600,6 +609,7 @@ def kmerplot(positions, counts, filename, top_kmers, fig_kw):
 
 
 def adaptermerplot(positions, counts, adapters, filename, fig_kw):
+    """Plot per-cycle percentages of k-mers matching known adapter sequences."""
     all_kmers = [counts[k].keys() for k in sorted(counts.keys())]
     kmers = tuple(
         set(list(
@@ -668,6 +678,7 @@ def adaptermerplot(positions, counts, adapters, filename, fig_kw):
 
 
 def mismatchplot(positions, counts, filename, fig_kw):
+    """Plot per-cycle reference base substitution fractions for aligned SAM/BAM reads."""
     cmap = _get_cmap('Set1')
     colors = [cmap(i) for i in np.linspace(0, 1, 12)]
     fig, axes = plt.subplots(
@@ -709,6 +720,7 @@ def mismatchplot(positions, counts, filename, fig_kw):
 
 
 def add_figure_to_archive(fig, zipfile, filename):
+    """Render ``fig`` as PNG into ``zipfile`` under ``filename`` and close ``fig``."""
     bytes_buf = BytesIO()
     fig.savefig(bytes_buf, format='png')
     bytes_buf.seek(0)

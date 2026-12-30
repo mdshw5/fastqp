@@ -10,7 +10,9 @@ Features
 
 - Requires only Python with Numpy, Scipy, and Matplotlib libraries
 - Works with (gzipped) FASTQ, SAM, and BAM formatted reads
-- Tabular, tidy, output statistics so you can create your own graphs
+- Tabular tidy TSV and versioned JSON output (with a MultiQC-friendly contract)
+- Batch processing across multiple files or a sample manifest
+- Configurable QC fail thresholds (`--qc-config`) and pipeline gating (`--fail-on-qc`)
 - A useful set of default graphics rivaling comparable QC packages
 - Counts *all* IUPAC ambiguous nucleotide codes (NMWSKRYVHDB) if present in sequences
 - Downsamples input files to around 2,000,000 reads (user adjustable)
@@ -244,6 +246,14 @@ sample names:
 lane1/R1.fastq.gz	control_1
 lane2/R1.fastq.gz	treated_1
 ```
+
+Documentation & Library API
+---------------------------
+
+See [docs/analysis_modules.md](docs/analysis_modules.md) for detailed
+descriptions of every analysis module, metric formula, output schema, and the
+Python library API (`fastqp.cli.analyze`, `fastqp.FastqReader`, `fastqp.plots`,
+and `fastqp.adapters`).
 
 `-d/--count-duplicates` scans the entire input file (sampling is disabled) and
 requires the `duplicates` extra described above. Note that the

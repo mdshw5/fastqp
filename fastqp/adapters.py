@@ -7,22 +7,24 @@ Illumina instruments and products only. All other uses are strictly prohibited.
 from itertools import chain
 
 
-class IndexedAdapter(object):
-    def __init__(self, name, p1, p2=None, index_sequences=[None]):
+class IndexedAdapter:
+    """Illumina adapter template expanded across optional barcode index sequences."""
+
+    def __init__(self, name, p1, p2=None, index_sequences=(None,)):
         self.name = name
         self.p1 = p1
         self.p2 = p2
-        self.index_sequences = index_sequences
+        self.index_sequences = list(index_sequences)
         self.adapters = []
         if p2 is None:
-            assert index_sequences == [None]
+            assert self.index_sequences == [None]
             self.adapters.append(p1)
-        elif index_sequences == [None]:
+        elif self.index_sequences == [None]:
             assert p1 is not None and p2 is not None
             self.adapters.append(''.join([p1, p2]))
-        elif index_sequences is not None:
+        elif self.index_sequences is not None:
             assert p1 is not None and p2 is not None
-            for index in index_sequences:
+            for index in self.index_sequences:
                 self.adapters.append(''.join([p1, index, p2]))
 
     def __repr__(self):
