@@ -22,8 +22,11 @@ from fastqp import (FastqReader, __version__, bam_read_count, gc, mean,
                     padbases, percentile, reverse_complement, weighted_median,
                     window)
 from fastqp.adapters import all_adapter_sequences
-from fastqp.plots import (adaptermerplot, depthplot, gcdist, gcplot, kmerplot,
-                          mismatchplot, nucplot, qualdist, qualmap, qualplot)
+from fastqp.methylation import (MethylationStats, extract_read_methylation,
+                                parse_sam_tags_safe)
+from fastqp.plots import (adaptermerplot, convplot, depthplot, gcdist, gcplot,
+                          kmerplot, mbiasplot, methdist, mismatchplot, nucplot,
+                          qualdist, qualmap, qualplot)
 
 JSON_SCHEMA_VERSION = 1
 QC_FAIL_EXIT_CODE = 3
@@ -73,6 +76,7 @@ class AnalysisResult:
     elapsed: float
     qc_checks: dict = field(default_factory=dict)
     qc_warnings: list = field(default_factory=list)
+    methylation: object = None
 
     @property
     def duplicate_rate(self):
@@ -190,9 +194,18 @@ def _normalize_args(arguments):
     data.setdefault('manifest', None)
     data.setdefault('combined', None)
     data.setdefault('header', False)
+    data.setdefault('methylation', False)
+    data.setdefault('methylation_format', 'auto')
+    data.setdefault('meth_threshold', 0.5)
     for key in DEFAULT_QC_THRESHOLDS:
         data.setdefault(key, None)
     return Bunch(data)
+
+
+def _validate_meth_threshold(value):
+    if not _is_real_number(value) or not (0 <= value <= 1):
+        sys.exit("--meth-threshold must be a finite number in [0, 1].\n")
+    return float(value)
 
 
 _SAMPLE_EXTENSIONS = ('.fastq.gz', '.fq.gz', '.fastq', '.fq', '.sam', '.bam', '.gz')
@@ -264,6 +277,7 @@ def analyze(arguments):
     args = _normalize_args(arguments)
     priors = _parse_base_probs(args.base_probs)
     qc_thresholds = resolve_qc_thresholds(args)
+    meth_threshold = _validate_meth_threshold(args.meth_threshold)
 
     if (args.leftlimit > 0) and (args.rightlimit > 0):
         if args.rightlimit < args.leftlimit:
@@ -283,13 +297,25 @@ def analyze(arguments):
 
     time_start = time.time()
     try:
-        return _analyze_stream(input_fh, args, priors, qc_thresholds, time_start)
+        return _analyze_stream(input_fh, args, priors, qc_thresholds, meth_threshold, time_start)
     finally:
         if owns_input and not input_fh.closed:
             input_fh.close()
 
 
-def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
+def _sam_line_length(read):
+    """Estimate serialized SAM line length in bytes without parsing aux tags."""
+    core = (
+        read.qname, str(read.flag), read.rname, str(read.pos), str(read.mapq),
+        read.cigar, read.rnext, str(read.pnext), str(read.tlen),
+        read.seq, read.qual,
+    )
+    raw_tags = getattr(read, '_tags', ())
+    n_fields = len(core) + len(raw_tags)
+    return sum(len(f) for f in core) + sum(len(t) for t in raw_tags) + n_fields
+
+
+def _analyze_stream(input_fh, args, priors, qc_thresholds, meth_threshold, time_start):
     if input_fh.name != '<stdin>':
         bsize = os.path.getsize(input_fh.name)
 
@@ -329,8 +355,8 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
     elif ext == '.sam':
         with Reader(open(input_fh.name)) as fh:
             for read in fh:
-                sample_lengths.append(len(read))
-                sample_binsizes.append(len(str(read)))
+                sample_lengths.append(len(read.seq) if read.seq != '*' else len(read))
+                sample_binsizes.append(_sam_line_length(read))
                 est_counter += 1
                 if est_counter == 10000:
                     break
@@ -427,15 +453,22 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
     start = args.leftlimit - 1
     stop = args.rightlimit if args.rightlimit > 0 else None
     is_aligned = isinstance(infile, Reader)
+    meth_stats = (
+        MethylationStats(fmt=args.methylation_format, threshold=meth_threshold)
+        if args.methylation and is_aligned else None
+    )
     if (args.aligned_only or args.unaligned_only or args.ignore_qcfail) and not is_aligned:
         if not args.quiet:
             sys.stderr.write("--aligned-only, --unaligned-only and --ignore-qcfail "
                              "only apply to SAM/BAM input; ignoring for FASTQ.\n")
+    if args.methylation and not is_aligned and not args.quiet:
+        sys.stderr.write("--methylation only applies to SAM/BAM input; ignoring for FASTQ.\n")
     try:
         reads = itertools.islice(infile, 0, None, n)
 
         for read in reads:
             stored_seq = None
+            orig_seq = None
             if isinstance(read, Sam):
                 if args.ignore_qcfail and not read.passing:
                     continue
@@ -443,13 +476,17 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
                     continue
                 elif args.unaligned_only and read.mapped:
                     continue
+                # Populate read._cache['tags'] with B-array-aware parser so
+                # ML:B:C tags never break simplesam's read.parse_md().
+                parse_sam_tags_safe(read)
                 stored_seq = read.seq
                 if read.reverse:
-                    seq = reverse_complement(stored_seq)
+                    orig_seq = reverse_complement(stored_seq)
                     qual = read.qual[::-1]
                 else:
-                    seq = stored_seq
+                    orig_seq = stored_seq
                     qual = read.qual
+                seq = orig_seq
             else:
                 seq = read.seq
                 qual = read.qual
@@ -461,6 +498,13 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
                 act_nlines += n
                 continue
             cycle_gc[gc(seq)] += 1
+
+            if meth_stats is not None and isinstance(read, Sam):
+                detected_fmt, meth_calls = extract_read_methylation(
+                    read, stored_seq, orig_seq,
+                    fmt=args.methylation_format, threshold=meth_threshold)
+                if meth_calls is not None:
+                    meth_stats.add_read(detected_fmt, meth_calls, start, stop)
 
             if args.count_duplicates:
                 if seq in bloom_filter:
@@ -593,6 +637,9 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
         'aligned_only': bool(args.aligned_only),
         'unaligned_only': bool(args.unaligned_only),
         'ignore_qcfail': bool(args.ignore_qcfail),
+        'methylation': bool(args.methylation),
+        'methylation_format': args.methylation_format,
+        'meth_threshold': meth_threshold,
         'qc_thresholds': dict(qc_thresholds),
     }
 
@@ -677,6 +724,12 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
                     "Note: --max-dup-rate requires -d/--count-duplicates; check skipped.\n"
                 )
 
+    if meth_stats is not None and not meth_stats.has_data and not args.quiet:
+        sys.stderr.write(
+            "Note: --methylation enabled, but no matching methylation tags "
+            "(MM/ML or XM) were found.\n"
+        )
+
     elapsed = time.time() - time_start
     return AnalysisResult(
         sample=sample_name,
@@ -705,6 +758,7 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
         elapsed=elapsed,
         qc_checks=qc_checks,
         qc_warnings=qc_warnings,
+        methylation=meth_stats,
     )
 
 
@@ -750,6 +804,27 @@ def write_tsv(result, stream, include_header=False):
         stream.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
             row=sample_name, column='duplicate', pos='None',
             value=result.duplicate_rate))
+
+    if result.methylation is not None and result.methylation.has_data:
+        for position in result.positions:
+            metrics = result.methylation.cycle_metrics(position)
+            if metrics is None:
+                continue
+            if metrics['cpg_meth_pct'] is not None:
+                stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+                    row=sample_name, column='cpg_meth', pos=position,
+                    value=metrics['cpg_meth_pct']))
+            if metrics['non_cpg_conv_pct'] is not None:
+                stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+                    row=sample_name, column='non_cpg_conv', pos=position,
+                    value=metrics['non_cpg_conv_pct']))
+            stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+                row=sample_name, column='cytosine_conv', pos=position,
+                value=metrics['all_c_conv_pct']))
+        for pct in range(101):
+            stream.write("{row}\t{column}\t{pos:n}\t{value:n}\n".format(
+                row=sample_name, column='read_meth', pos=pct,
+                value=result.methylation.read_methyl_pct[pct]))
 
 
 def result_to_dict(result):
@@ -811,6 +886,10 @@ def result_to_dict(result):
             'count': result.duplicates if result.count_duplicates else None,
             'method': 'bloom' if result.count_duplicates else None,
         },
+        'methylation': (
+            result.methylation.to_dict(result.positions)
+            if result.methylation is not None else {'enabled': False}
+        ),
         'qc': {
             'status': result.qc_status,
             'warnings': list(result.qc_warnings),
@@ -842,6 +921,10 @@ def write_figures(result, output_base):
                        result.adapter_kmers, zip_archive, fig_kw)
         if result.is_aligned:
             mismatchplot(result.positions, result.cycle_mismatch, zip_archive, fig_kw)
+        if result.methylation is not None and result.methylation.has_data:
+            mbiasplot(result.positions, result.methylation, zip_archive, fig_kw)
+            convplot(result.positions, result.methylation, zip_archive, fig_kw)
+            methdist(result.methylation.read_methyl_pct, zip_archive, fig_kw)
 
 
 def emit_summary(result, quiet=False):
@@ -898,6 +981,7 @@ def _run_batch(arguments, args, entries):
     # Validate global options and input existence before creating output directories
     _parse_base_probs(args.base_probs)
     resolve_qc_thresholds(args)
+    _validate_meth_threshold(args.meth_threshold)
 
     resolved_entries = []
     seen_names = set()
@@ -1075,6 +1159,17 @@ def build_parser():
     parser.add_argument('--ignore-qcfail', action="store_true", default=False,
                         help="skip reads flagged as vendor QC fail (SAM/BAM FLAG 0x200; "
                              "no effect on FASTQ) (default: %(default)s)")
+    parser.add_argument('--methylation', action="store_true", default=False,
+                        help="summarize cytosine methylation and conversion statistics from "
+                             "SAM/BAM tags (SAMtags MM/ML/MN including bobbypin, or Bismark XM) "
+                             "(default: %(default)s)")
+    parser.add_argument('--methylation-format', type=str, default='auto',
+                        choices=['auto', 'samtags', 'bismark'],
+                        help="methylation tag format to decode when --methylation is enabled "
+                             "(default: %(default)s)")
+    parser.add_argument('--meth-threshold', type=float, default=0.5,
+                        help="minimum ML/255 probability in [0, 1] to call a SAMtags MM/ML "
+                             "site methylated (default: %(default)s)")
     return parser
 
 

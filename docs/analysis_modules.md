@@ -135,7 +135,40 @@ per-read metrics into an `AnalysisResult`:
   the fraction of reads whose (cycle-limited) sequence was previously observed.
   Mutually exclusive with `-s/--binsize` and `-n/--nreads`.
 
-### 12. Configurable QC Thresholds & Pipeline Gating
+### 12. Cytosine Methylation & Conversion (`--methylation`, SAM/BAM only)
+- **Figures:**
+  - `cycle_specific_methylation_bias.png` (`mbiasplot`): per-cycle CpG and
+    non-CpG cytosine methylation percentages (M-bias).
+  - `cycle_specific_cytosine_conversion.png` (`convplot`): per-cycle non-CpG
+    and all-C cytosine conversion percentages.
+  - `methylation_distribution.png` (`methdist`): per-read methyl-C content
+    percentage histogram (`0..100%`).
+- **TSV:** `cpg_meth` (cycle `<pos>`), `non_cpg_conv` (cycle `<pos>`),
+  `cytosine_conv` (cycle `<pos>`), and `read_meth` (cycle `0..100`).
+- **JSON:** `methylation` block containing `enabled`, `format`, `threshold`,
+  `reads_with_calls`, `detected_formats`, `summary` (`cpg_methylation_pct`,
+  `non_cpg_methylation_pct`, `non_cpg_conversion_pct`, `all_c_conversion_pct`,
+  `mean_read_methyl_pct`, `cpg_calls`, `non_cpg_calls`, `total_calls`),
+  `per_cycle`, and `read_methyl_pct`.
+- **Supported tag formats (`--methylation-format {auto,samtags,bismark}`):**
+  - **SAMtags (`MM`/`ML`/`MN`, plus legacy lowercase `Mm`/`Ml`):** decodes
+    5-methylcytosine calls in original-read orientation, supporting both
+    single-strand (`C+m` / `C+27551`, e.g., ONT Dorado and PacBio) and
+    dual-strand hairpin bisulfite callers such as
+    [`mdshw5/bobbypin`](https://github.com/mdshw5/bobbypin) (`C+m` top-strand
+    and `G-m` bottom-strand calls in both implicit `.` mode and explicit `?`
+    mode with `ML=0` for called unmodified bases, including unaligned
+    `consensus.sam` and aligned `aligned.bam`). Records whose `MN` tag does not
+    match `len(SEQ)` are skipped. Listed sites with `ML` are called methylated
+    when `ML > 0` and `ML / 255 >= --meth-threshold` (default `0.5`).
+  - **Bismark (`XM:Z`):** decodes `Z`/`z` (CpG), `X`/`x` (CHG), `H`/`h` (CHH),
+    and `U`/`u` (unknown context), reversing the string on reverse-strand
+    (`FLAG 0x10`) alignments to match original-read cycles.
+- **Note:** `fastqp`'s SAM tag parser handles `B`-type numeric arrays
+  (`ML:B:C,...`) natively even when `--methylation` is not passed, so SAM/BAM
+  files carrying `MM`/`ML` tags work without error across all modes.
+
+### 13. Configurable QC Thresholds & Pipeline Gating
 - **Flags:** `-mq/--median-qual`, `--kmer-slope`, `--kmer-pvalue`,
   `--max-dup-rate`, `--min-reads`, `--min-q30-rate`, `--qc-config FILE`,
   `--fail-on-qc`.
@@ -180,7 +213,7 @@ write_figures(result, 'sample1_figures')
 
 | Symbol | Purpose |
 |--------|---------|
-| `Fastq` | Lightweight record container (`name`, `seq`, `strand`, `qual`, `conv`) with slicing and `.gc()`. |
+| `Fastq` | Lightweight record container (`name`, `seq`, `strand`, `qual`) with slicing and `.gc()`. |
 | `FastqReader` | Context-managed streaming FASTQ / `.gz` reader with `.subsample(n)`. |
 | `Gzip` | System `gzip` subprocess wrapper implementing a file-like context manager. |
 | `gc(seq)` | Integer GC percentage (`0..100`) of a nucleotide sequence. |
@@ -189,15 +222,16 @@ write_figures(result, 'sample1_figures')
 | `percentile(counts, percent)` | Tukey-clamped percentile from a `{value: count}` histogram. |
 | `weighted_median(counts)` | Exact median from a `{value: count}` histogram in $O(K \log K)$ time. |
 | `mean(values)` | Arithmetic mean of a sequence of numbers. |
-| `encode_tag` / `decode_tag` / `parse_sam_tags` | SAM optional tag helpers (`A`, `i`, `f`, `Z`). |
+| `encode_tag` / `decode_tag` / `parse_sam_tags` | SAM optional tag helpers (`A`, `i`, `f`, `Z`, `H`, and numeric `B` arrays such as `ML:B:C,...`). |
+| `fastqp.methylation` | SAMtags `MM`/`ML`/`MN` (including `bobbypin`) and Bismark `XM` decoders plus `MethylationStats`. |
 
 ### Plotting & Adapter Catalog (`fastqp.plots`, `fastqp.adapters`)
 
 All plotting functions in `fastqp.plots` (`qualplot`, `qualdist`, `qualmap`,
 `nucplot`, `depthplot`, `gcplot`, `gcdist`, `kmerplot`, `adaptermerplot`,
-`mismatchplot`) render PNG figures directly into an open `zipfile.ZipFile`
-using matplotlib's headless `Agg` backend (unless `MPLBACKEND` is set) and
-close each figure after archiving.
+`mismatchplot`, `mbiasplot`, `convplot`, `methdist`) render PNG figures directly
+into an open `zipfile.ZipFile` using matplotlib's headless `Agg` backend (unless
+`MPLBACKEND` is set) and close each figure after archiving.
 
 `fastqp.adapters.all_adapter_sequences` exposes the tuple of expanded Illumina
 TruSeq and Nextera adapter oligonucleotide sequences constructed via
