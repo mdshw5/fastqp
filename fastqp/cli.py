@@ -187,9 +187,76 @@ def _normalize_args(arguments):
     data.setdefault('text', None)
     data.setdefault('qc_config', None)
     data.setdefault('fail_on_qc', False)
+    data.setdefault('manifest', None)
+    data.setdefault('combined', None)
+    data.setdefault('header', False)
     for key in DEFAULT_QC_THRESHOLDS:
         data.setdefault(key, None)
     return Bunch(data)
+
+
+_SAMPLE_EXTENSIONS = ('.fastq.gz', '.fq.gz', '.fastq', '.fq', '.sam', '.bam', '.gz')
+
+
+def _derive_sample_name(path):
+    """Derive a clean sample identifier from an input file path."""
+    base = os.path.basename(os.fspath(path))
+    lower = base.lower()
+    for ext in _SAMPLE_EXTENSIONS:
+        if lower.endswith(ext) and len(base) > len(ext):
+            return base[:-len(ext)]
+    stem, _ = os.path.splitext(base)
+    return stem or base
+
+
+def _read_manifest(manifest_path):
+    """Read a batch manifest file of ``path`` or ``path<TAB>sample_name`` lines."""
+    entries = []
+    try:
+        with open(manifest_path, 'r') as fh:
+            for line_num, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                parts = line.split('\t')
+                if len(parts) == 1:
+                    entries.append((parts[0].strip(), None))
+                elif len(parts) == 2:
+                    path_str, sample = parts[0].strip(), parts[1].strip()
+                    if not path_str or not sample:
+                        sys.exit("Invalid entry on line %d of manifest %s.\n" % (
+                            line_num, manifest_path))
+                    entries.append((path_str, sample))
+                else:
+                    sys.exit("Manifest line %d in %s has too many columns "
+                             "(expected path or path<TAB>sample).\n" % (
+                                 line_num, manifest_path))
+    except OSError as exc:
+        sys.exit("Unable to read --manifest file: %s\n" % exc)
+    if not entries:
+        sys.exit("Manifest file %s contains no input entries.\n" % manifest_path)
+    return entries
+
+
+def _collect_inputs(args):
+    """Return ``(entries, is_batch)`` where each entry is ``(path, explicit_name)``."""
+    raw_inputs = args.input
+    if raw_inputs is None:
+        positional = []
+    elif isinstance(raw_inputs, (str, os.PathLike)):
+        positional = [os.fspath(raw_inputs)]
+    else:
+        positional = [os.fspath(p) for p in raw_inputs]
+
+    entries = [(path, None) for path in positional]
+    if args.manifest:
+        entries.extend(_read_manifest(args.manifest))
+
+    if not entries:
+        sys.exit("At least one input file or --manifest is required.\n")
+
+    is_batch = len(entries) > 1 or bool(args.manifest)
+    return entries, is_batch
 
 
 def analyze(arguments):
@@ -641,8 +708,13 @@ def _analyze_stream(input_fh, args, priors, qc_thresholds, time_start):
     )
 
 
-def write_tsv(result, stream):
-    """Write headerless tidy 4-column TSV rows for ``result`` to ``stream``."""
+TSV_HEADER = "sample\tobservation\tcycle\tvalue\n"
+
+
+def write_tsv(result, stream, include_header=False):
+    """Write tidy 4-column TSV rows for ``result`` to ``stream``."""
+    if include_header:
+        stream.write(TSV_HEADER)
     sample_name = result.sample
     stream.write("{row}\t{column}\t{pos}\t{value:n}\n".format(
         row=sample_name, column='reads', pos='None', value=result.reads))
@@ -784,34 +856,144 @@ def emit_summary(result, quiet=False):
         sys.stderr.write(warning + '\n')
 
 
-def _write_output(path, writer, result):
+def _write_output(path, writer, result, **kwargs):
     if path == '-':
-        writer(result, sys.stdout)
+        writer(result, sys.stdout, **kwargs)
     else:
         with open(path, 'w') as fh:
-            writer(result, fh)
+            writer(result, fh, **kwargs)
+
+
+def write_combined_tsv(results, path, include_header=False):
+    """Write concatenated tidy TSV rows for multiple ``AnalysisResult`` objects."""
+    if path == '-':
+        stream = sys.stdout
+        owns = False
+    else:
+        stream = open(path, 'w')
+        owns = True
+    try:
+        if include_header:
+            stream.write(TSV_HEADER)
+        for result in results:
+            write_tsv(result, stream, include_header=False)
+    finally:
+        if owns:
+            stream.close()
+
+
+def _run_batch(arguments, args, entries):
+    if any(path == '-' for path, _ in entries):
+        sys.exit("Standard input (-) cannot be used in batch mode.\n")
+    if args.name:
+        sys.exit("-a/--name cannot be used in batch mode; use a two-column "
+                 "--manifest (path<TAB>name) to assign custom sample names.\n")
+    if args.text == '-':
+        sys.exit("Cannot write per-sample --text to stdout (-) in batch mode; "
+                 "use --combined - instead.\n")
+    if args.json == '-':
+        sys.exit("Cannot write per-sample --json to stdout (-) in batch mode; "
+                 "specify an output directory for --json.\n")
+
+    # Validate global options and input existence before creating output directories
+    _parse_base_probs(args.base_probs)
+    resolve_qc_thresholds(args)
+
+    resolved_entries = []
+    seen_names = set()
+    duplicates = []
+    for path, explicit_name in entries:
+        sample_name = explicit_name if explicit_name else _derive_sample_name(path)
+        if sample_name in seen_names:
+            duplicates.append(sample_name)
+        seen_names.add(sample_name)
+        resolved_entries.append((path, sample_name))
+    if duplicates:
+        sys.exit("Duplicate sample name(s) in batch: %s. Use a two-column "
+                 "--manifest (path<TAB>name) to assign unique names.\n" % (
+                     ', '.join(sorted(set(duplicates)))))
+
+    for path, _ in resolved_entries:
+        if not os.path.exists(path):
+            sys.exit("Input file not found: %s\n" % path)
+
+    out_dir = args.output
+    os.makedirs(out_dir, exist_ok=True)
+    text_dir = args.text
+    json_dir = args.json
+    if text_dir is None and json_dir is None:
+        text_dir = out_dir
+    if text_dir is not None:
+        os.makedirs(text_dir, exist_ok=True)
+    if json_dir is not None:
+        os.makedirs(json_dir, exist_ok=True)
+
+    results = []
+    for path, sample_name in resolved_entries:
+        sample_args = dict(arguments)
+        sample_args['input'] = path
+        sample_args['name'] = sample_name
+        sample_args['manifest'] = None
+
+        time_start = time.time()
+        result = analyze(sample_args)
+        if text_dir is not None:
+            _write_output(os.path.join(text_dir, sample_name + '.tsv'),
+                          write_tsv, result, include_header=args.header)
+        if json_dir is not None:
+            _write_output(os.path.join(json_dir, sample_name + '.fastqp.json'),
+                          write_json, result)
+        write_figures(result, os.path.join(out_dir, sample_name))
+        result.elapsed = time.time() - time_start
+        emit_summary(result, quiet=args.quiet)
+        results.append(result)
+
+    if args.combined is not None:
+        write_combined_tsv(results, args.combined, include_header=args.header)
+
+    if args.fail_on_qc and any(res.qc_status == 'fail' for res in results):
+        sys.exit(QC_FAIL_EXIT_CODE)
+    return results
 
 
 def run(arguments):
-    """Read FASTQ or SAM/BAM, tabulate metrics, and write requested outputs.
+    """Read FASTQ or SAM/BAM input(s), tabulate metrics, and write outputs.
 
     ``arguments`` is a dictionary so callers can invoke this programmatically.
+    Returns an ``AnalysisResult`` for single-file runs, or a list of
+    ``AnalysisResult`` objects in batch mode.
     """
     args = _normalize_args(arguments)
+    entries, is_batch = _collect_inputs(args)
+    if is_batch:
+        return _run_batch(arguments, args, entries)
+
+    single_path, _ = entries[0]
+    single_args = dict(arguments)
+    single_args['input'] = single_path
+
     text_target = args.text
     json_target = args.json
-    if text_target is None and json_target is None:
+    if text_target is None and json_target is None and args.combined is None:
         text_target = '-'
-    if text_target == '-' and json_target == '-':
-        sys.exit("Cannot write both --text and --json to stdout (-).\n")
+    stdout_targets = [
+        name for name, val in (('--text', text_target), ('--json', json_target),
+                               ('--combined', args.combined))
+        if val == '-'
+    ]
+    if len(stdout_targets) > 1:
+        sys.exit("Cannot write multiple outputs (%s) to stdout (-).\n" % (
+            ', '.join(stdout_targets)))
 
     time_start = time.time()
-    result = analyze(arguments)
+    result = analyze(single_args)
 
     if text_target is not None:
-        _write_output(text_target, write_tsv, result)
+        _write_output(text_target, write_tsv, result, include_header=args.header)
     if json_target is not None:
         _write_output(json_target, write_json, result)
+    if args.combined is not None:
+        write_combined_tsv([result], args.combined, include_header=args.header)
 
     write_figures(result, args.output)
     result.elapsed = time.time() - time_start
@@ -825,23 +1007,34 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog='fastqp', description="simple NGS read quality assessment using Python")
     parser.add_argument(
-        'input', type=str, help="input file (one of .sam, .bam, .fq, or .fastq(.gz) or stdin (-))")
+        'input', nargs='*', type=str,
+        help="input file(s) (.sam, .bam, .fq, or .fastq(.gz)) or stdin (-)")
+    parser.add_argument('-m', '--manifest', type=str, default=None, metavar='FILE',
+                        help="file listing input paths for batch processing (one per line, "
+                             "optional path<TAB>sample_name; ignores blank lines and # comments)")
     parser.add_argument('-q', '--quiet', action="store_true", default=False,
                         help="do not print any messages (default: %(default)s)")
     parser.add_argument('-a', '--name', type=str,
-                        help='sample name identifier for text and graphics output (default: input file name)')
+                        help='sample name identifier for text and graphics output '
+                             '(single-input mode only; default: input file name)')
     parser.add_argument('-p', '--base-probs', type=str, default='0.25,0.25,0.25,0.25,0.1',
                         help='probabilities for observing A,T,C,G,N in reads (default: %(default)s)')
     parser.add_argument('-k', '--kmer', type=int, default=5, choices=range(2, 8),
                         help='length of kmer for over-represented kmer counts (default: %(default)s)')
     parser.add_argument('-o', '--output', type=str, default='fastqp_figures',
-                        help="base name for the output ZIP of figures (default: %(default)s)")
+                        help="base name for the output ZIP of figures, or output directory in "
+                             "batch mode (default: %(default)s)")
     parser.add_argument('-e', '--text', type=str, default=None,
-                        help="file name for tidy text output, or - for stdout "
-                             "(default: - unless --json is specified)")
+                        help="file name for tidy text output (or - for stdout), or output "
+                             "directory in batch mode (default: - unless --json is specified)")
     parser.add_argument('-j', '--json', type=str, default=None,
-                        help="file name for versioned JSON output (recommended MultiQC naming: "
-                             "<sample>.fastqp.json), or - for stdout (default: %(default)s)")
+                        help="file name for versioned JSON output (<sample>.fastqp.json, or - for "
+                             "stdout), or output directory in batch mode (default: %(default)s)")
+    parser.add_argument('--combined', type=str, default=None, metavar='FILE',
+                        help="write a concatenated tidy TSV table across all analysed samples "
+                             "(or - for stdout) (default: %(default)s)")
+    parser.add_argument('--header', action="store_true", default=False,
+                        help="prepend a column header row to tidy TSV output (default: %(default)s)")
     parser.add_argument('-t', '--type', type=str, default=None,
                         choices=['fastq', 'gz', 'sam', 'bam'], help="file type (default: auto)")
     parser.add_argument('-ll', '--leftlimit', type=int, default=1,

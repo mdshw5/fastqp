@@ -42,27 +42,32 @@ Usage
 -----
 
 ```
-usage: fastqp [-h] [-q] [-a NAME] [-p BASE_PROBS] [-k {2,3,4,5,6,7}]
-              [-o OUTPUT] [-e TEXT] [-j JSON] [-t {fastq,gz,sam,bam}]
+usage: fastqp [-h] [-m FILE] [-q] [-a NAME] [-p BASE_PROBS]
+              [-k {2,3,4,5,6,7}] [-o OUTPUT] [-e TEXT] [-j JSON]
+              [--combined FILE] [--header] [-t {fastq,gz,sam,bam}]
               [-ll LEFTLIMIT] [-rl RIGHTLIMIT] [-mq MEDIAN_QUAL]
               [--kmer-slope KMER_SLOPE] [--kmer-pvalue KMER_PVALUE]
               [--max-dup-rate MAX_DUP_RATE] [--min-reads MIN_READS]
               [--min-q30-rate MIN_Q30_RATE] [--qc-config FILE] [--fail-on-qc]
               [-s BINSIZE | -n NREADS | -d]
               [--aligned-only | --unaligned-only] [--ignore-qcfail]
-              input
+              [input ...]
 
 simple NGS read quality assessment using Python
 
 positional arguments:
-  input                 input file (one of .sam, .bam, .fq, or .fastq(.gz) or
-                        stdin (-))
+  input                 input file(s) (.sam, .bam, .fq, or .fastq(.gz)) or
+                        stdin (-)
 
 options:
   -h, --help            show this help message and exit
+  -m FILE, --manifest FILE
+                        file listing input paths for batch processing (one per
+                        line, optional path<TAB>sample_name; ignores blank
+                        lines and # comments)
   -q, --quiet           do not print any messages (default: False)
   -a NAME, --name NAME  sample name identifier for text and graphics output
-                        (default: input file name)
+                        (single-input mode only; default: input file name)
   -p BASE_PROBS, --base-probs BASE_PROBS
                         probabilities for observing A,T,C,G,N in reads
                         (default: 0.25,0.25,0.25,0.25,0.1)
@@ -70,13 +75,18 @@ options:
                         length of kmer for over-represented kmer counts
                         (default: 5)
   -o OUTPUT, --output OUTPUT
-                        base name for the output ZIP of figures (default:
-                        fastqp_figures)
-  -e TEXT, --text TEXT  file name for tidy text output, or - for stdout
-                        (default: - unless --json is specified)
-  -j JSON, --json JSON  file name for versioned JSON output (recommended
-                        MultiQC naming: <sample>.fastqp.json), or - for stdout
-                        (default: None)
+                        base name for the output ZIP of figures, or output
+                        directory in batch mode (default: fastqp_figures)
+  -e TEXT, --text TEXT  file name for tidy text output (or - for stdout), or
+                        output directory in batch mode (default: - unless
+                        --json is specified)
+  -j JSON, --json JSON  file name for versioned JSON output
+                        (<sample>.fastqp.json, or - for stdout), or output
+                        directory in batch mode (default: None)
+  --combined FILE       write a concatenated tidy TSV table across all
+                        analysed samples (or - for stdout) (default: None)
+  --header              prepend a column header row to tidy TSV output
+                        (default: False)
   -t {fastq,gz,sam,bam}, --type {fastq,gz,sam,bam}
                         file type (default: auto)
   -ll LEFTLIMIT, --leftlimit LEFTLIMIT
@@ -212,6 +222,28 @@ before exiting):
 | `1` | Input, configuration, or runtime error |
 | `2` | Invalid command-line arguments |
 | `3` | QC threshold failure with `--fail-on-qc` |
+
+Batch mode
+----------
+
+Pass multiple input files or a `--manifest` file to run a batch where each
+input produces its own `<sample>.zip` figure archive and per-sample data table
+inside `-o/--output` (treated as an output directory):
+
+```bash
+fastqp sample1.fastq.gz sample2.fastq.gz -o qc_out \
+  -j qc_out --combined qc_out/all_samples.tsv --header
+```
+
+Manifest files list one input path per line (blank lines and `#` comments are
+ignored) and optionally accept a second tab-separated column to set custom
+sample names:
+
+```tsv
+# path	sample_name
+lane1/R1.fastq.gz	control_1
+lane2/R1.fastq.gz	treated_1
+```
 
 `-d/--count-duplicates` scans the entire input file (sampling is disabled) and
 requires the `duplicates` extra described above. Note that the
